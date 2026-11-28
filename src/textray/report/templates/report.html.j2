@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{ title }} — textray Diagnostic Report</title>
+  <script src="https://cdn.jsdelivr.net/npm/vega@5"></script>
+  <script src="https://cdn.jsdelivr.net/npm/vega-lite@5"></script>
+  <script src="https://cdn.jsdelivr.net/npm/vega-embed@6"></script>
+  <style>
+    :root {
+      --bg: #F8FAFC;
+      --card: #FFFFFF;
+      --border: #E2E8F0;
+      --text: #0F172A;
+      --muted: #475569;
+      --pos: #2563EB;
+      --neg: #D95F02;
+      --crit-bg: #FEF2F2;
+      --crit-bd: #DC2626;
+      --crit-fg: #991B1B;
+      --warn-bg: #FFFBEB;
+      --warn-bd: #D97706;
+      --warn-fg: #92400E;
+      --info-bg: #EFF6FF;
+      --info-bd: #2563EB;
+      --info-fg: #1E40AF;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .container { max-width: 1180px; margin: 0 auto; padding: 28px 24px 64px 24px; }
+    header.hero {
+      background: linear-gradient(135deg, #0F172A 0%, #1E293B 100%);
+      color: #FFFFFF;
+      border-radius: 12px;
+      padding: 28px 32px;
+      margin-bottom: 24px;
+    }
+    header.hero h1 { margin: 0 0 8px 0; font-size: 26px; letter-spacing: -0.02em; }
+    .hero-meta { display: flex; flex-wrap: wrap; gap: 16px; font-size: 13px; color: #CBD5E1; }
+    .badge {
+      display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    }
+    .badge-pos { background: rgba(37, 99, 235, 0.25); color: #BFDBFE; }
+    .badge-neg { background: rgba(217, 95, 2, 0.25); color: #FED7AA; }
+    .nav-bar {
+      display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 22px;
+    }
+    .nav-bar a {
+      text-decoration: none; font-size: 12px; font-weight: 600; color: var(--muted);
+      background: var(--card); border: 1px solid var(--border); padding: 6px 12px;
+      border-radius: 999px; transition: all 0.15s ease;
+    }
+    .nav-bar a:hover { border-color: var(--pos); color: var(--pos); }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+      padding: 24px 26px; margin-bottom: 22px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+    .card h2 { margin: 0 0 4px 0; font-size: 19px; color: var(--text); }
+    .card .desc { margin: 0 0 14px 0; font-size: 13px; color: var(--muted); }
+    .alert {
+      padding: 10px 14px; border-radius: 6px; margin: 8px 0; font-size: 13px; border-left: 4px solid;
+    }
+    .alert-critical { background: var(--crit-bg); border-color: var(--crit-bd); color: var(--crit-fg); }
+    .alert-warning  { background: var(--warn-bg); border-color: var(--warn-bd); color: var(--warn-fg); }
+    .alert-info     { background: var(--info-bg); border-color: var(--info-bd); color: var(--info-fg); }
+    .metrics-grid { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0 18px 0; }
+    .metric-pill {
+      background: #F8FAFC; border: 1px solid var(--border); border-radius: 8px;
+      padding: 8px 13px; min-width: 130px;
+    }
+    .metric-pill .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .metric-pill .v { font-size: 16px; font-weight: 700; color: var(--text); margin-top: 2px; }
+    .chart-wrap { margin: 14px 0 18px 0; overflow-x: auto; }
+    details.table-box { margin-top: 12px; }
+    details.table-box summary {
+      cursor: pointer; font-size: 13px; font-weight: 600; color: var(--pos); padding: 4px 0;
+    }
+    .table-scroll { overflow-x: auto; margin-top: 8px; }
+    .tr-table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+    .tr-table th {
+      background: #F1F5F9; color: var(--text); text-align: left; padding: 7px 10px;
+      border-bottom: 2px solid #CBD5E1; font-weight: 600; white-space: nowrap;
+    }
+    .tr-table td {
+      padding: 6px 10px; border-bottom: 1px solid var(--border); color: #1E293B; vertical-align: top;
+    }
+    .tr-table tr:hover td { background: #F8FAFC; }
+    footer { text-align: center; font-size: 12px; color: var(--muted); margin-top: 36px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="hero">
+      <h1>{{ title }}</h1>
+      <div class="hero-meta">
+        <span>Documents: <strong>{{ n_docs }}</strong></span>
+        <span>Positive: <span class="badge badge-pos">{{ pos_name }}</span></span>
+        <span>Negative: <span class="badge badge-neg">{{ neg_name }}</span></span>
+        <span>Generated: {{ generated_at }}</span>
+      </div>
+    </header>
+
+    <section class="card" id="red-flags">
+      <h2>Executive Red Flags &amp; Diagnostic Alerts</h2>
+      <p class="desc">
+        Automated leakage, artifact, and data-quality findings aggregated across all modules:
+        <strong>{{ warning_counts.critical }}</strong> critical,
+        <strong>{{ warning_counts.warning }}</strong> warnings,
+        <strong>{{ warning_counts.info }}</strong> info notes.
+      </p>
+      {% if warnings %}
+        {% for w in warnings %}
+          <div class="alert alert-{{ w.severity }}">
+            <strong>[{{ w.severity | upper }}] {{ w.category }}</strong>
+            <span style="opacity:0.75;">({{ w.section_title }})</span>: {{ w.message }}
+          </div>
+        {% endfor %}
+      {% else %}
+        <div class="alert alert-info">No major leakage or artifact red flags triggered across the evaluated checks.</div>
+      {% endif %}
+    </section>
+
+    <nav class="nav-bar">
+      {% for sec in sections %}
+        <a href="#{{ sec.id }}">{{ sec.title }}</a>
+      {% endfor %}
+    </nav>
+
+    {% for sec in sections %}
+    <section class="card" id="{{ sec.id }}">
+      <h2>{{ sec.title }}</h2>
+      {% if sec.description %}
+        <p class="desc">{{ sec.description }}</p>
+      {% endif %}
+
+      {% for w in sec.warnings %}
+        <div class="alert alert-{{ w.severity }}">
+          <strong>[{{ w.severity | upper }}] {{ w.category }}:</strong> {{ w.message }}
+        </div>
+      {% endfor %}
+
+      {% if sec.metrics %}
+        <div class="metrics-grid">
+          {% for m in sec.metrics %}
+            <div class="metric-pill">
+              <div class="k">{{ m.label }}</div>
+              <div class="v">{{ m.value }}</div>
+            </div>
+          {% endfor %}
+        </div>
+      {% endif %}
+
+      {% if sec.chart_id %}
+        <div id="{{ sec.chart_id }}" class="chart-wrap"></div>
+      {% endif %}
+
+      {% if sec.table_html %}
+        <details class="table-box" {% if not sec.chart_id %}open{% endif %}>
+          <summary>View Data Table (showing up to 20 of {{ sec.total_rows }} rows)</summary>
+          <div class="table-scroll">{{ sec.table_html | safe }}</div>
+        </details>
+      {% endif %}
+    </section>
+    {% endfor %}
+
+    <footer>Generated by <strong>textray</strong> — Binary Text Classification Diagnostics</footer>
+  </div>
+
+  <script>
+    {% for sec in sections %}
+      {% if sec.chart_id and sec.chart_spec %}
+        vegaEmbed("#{{ sec.chart_id }}", {{ sec.chart_spec | safe }}, {actions: true});
+      {% endif %}
+    {% endfor %}
+  </script>
+</body>
+</html>

@@ -1,0 +1,104 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "textray"
+version = "0.1.0"
+description = "Interactive diagnostic visualizations and leakage auditing for binary text classification."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+    { name = "MLResearch42", email = "MLResearch42@users.noreply.github.com" },
+]
+keywords = [
+    "nlp",
+    "text-classification",
+    "machine-learning",
+    "diagnostics",
+    "data-leakage",
+    "altair",
+    "visualization",
+    "explainability",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: Visualization",
+    "Topic :: Text Processing :: Linguistic",
+]
+dependencies = [
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "scipy>=1.11",
+    "scikit-learn>=1.3",
+    "altair>=5.2",
+    "jinja2>=3.1",
+    "nltk>=3.8",
+    "spacy>=3.7",
+]
+
+[project.optional-dependencies]
+embeddings = [
+    "umap-learn>=0.5.5",
+    "sentence-transformers>=2.6",
+]
+export = [
+    "vl-convert-python>=1.3",
+]
+all = [
+    "textray[embeddings,export]",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+    "ruff>=0.4",
+    "mypy>=1.10",
+    "pandas-stubs>=2.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/MLResearch42/textray"
+Repository = "https://github.com/MLResearch42/textray"
+Issues = "https://github.com/MLResearch42/textray/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/textray"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/tests",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+warn_return_any = false
+warn_unused_ignores = true
+ignore_missing_imports = true
+disallow_untyped_defs = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
