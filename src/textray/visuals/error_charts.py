@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import altair as alt
+import numpy as np
 import pandas as pd
 
 from textray.visuals.theme import (
@@ -125,22 +126,36 @@ def build_label_issues_chart(
 
     color_scale = class_color_scale(pos_name, neg_name)
 
+    # Bin in pandas so the chart carries 25 rows, not one row (and snippet) per document.
+    n_bins = 25
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    counts, _ = np.histogram(issues_df["disagreement_score"].clip(0.0, 1.0), bins=edges)
+    bins_df = pd.DataFrame(
+        {"bin_start": edges[:-1].round(4), "bin_end": edges[1:].round(4), "documents": counts}
+    )
     hist = (
-        alt.Chart(issues_df)
-        .mark_bar(color=NEUTRAL_COLOR, opacity=0.85, cornerRadiusTopLeft=2, cornerRadiusTopRight=2)
+        alt.Chart(bins_df)
+        # No cornerRadius here: Vega-Lite drops the x range of pre-binned bars that have one.
+        .mark_bar(color=NEUTRAL_COLOR, opacity=0.85, binSpacing=1)
         .encode(
             x=alt.X(
-                "disagreement_score:Q",
-                bin=alt.Bin(maxbins=25, extent=[0, 1]),
+                "bin_start:Q",
+                bin="binned",
+                scale=alt.Scale(domain=[0, 1]),
                 title="Label Disagreement Score (1.0 = Highest-Confidence Conflict)",
             ),
-            y=alt.Y("count():Q", title="Documents"),
+            x2="bin_end:Q",
+            y=alt.Y("documents:Q", title="Documents"),
             color=alt.condition(
-                "datum.bin_maxbins_25_disagreement_score >= 0.75",
+                "datum.bin_start >= 0.75",
                 alt.value(WARNING_COLOR),
                 alt.value(NEUTRAL_COLOR),
             ),
-            tooltip=[alt.Tooltip("count():Q", title="Documents", format=",")],
+            tooltip=[
+                alt.Tooltip("bin_start:Q", title="From", format=".2f"),
+                alt.Tooltip("bin_end:Q", title="To", format=".2f"),
+                alt.Tooltip("documents:Q", title="Documents", format=","),
+            ],
         )
     )
     thresh_rule = (

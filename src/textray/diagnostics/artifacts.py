@@ -7,15 +7,17 @@ from collections.abc import Iterable
 
 import numpy as np
 import pandas as pd
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
-from sklearn.model_selection import StratifiedKFold
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
 
+from textray.core.cv import (
+    BaselineCache,
+    CanaryResult,
+    cached_metadata_canary,
+    cached_text_baseline,
+    oof_text_baseline,
+)
 from textray.core.result import DiagnosticResult, DiagnosticWarning, Severity
-from textray.core.text_utils import ARTIFACT_PATTERNS, mask_terms_series
+from textray.core.text_utils import ARTIFACT_PATTERNS, mask_terms_series, strip_dates
 from textray.core.validation import ValidatedDataset
 from textray.diagnostics.lexical import compute_dividing_terms_table
 from textray.visuals.artifact_charts import (
@@ -25,59 +27,81 @@ from textray.visuals.artifact_charts import (
 )
 
 _PUNCT_RE = re.compile(r"[^\w\s]")
-_SENT_SPLIT_RE = re.compile(r"[.!?]+")
+# A sentence = a run between . ! ? that contains at least one visible character.
+_SENTENCE_RE = re.compile(r"[^.!?]*[^.!?\s][^.!?]*")
 _DIGIT_RE = re.compile(r"\d")
-_DATE_STRIP_RE = re.compile(
-    r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
-    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|"
-    r"(?:19|20)\d{2}|\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})\b",
-    re.IGNORECASE,
-)
+_URL_RE = ARTIFACT_PATTERNS["urls"]
+_EMAIL_RE = ARTIFACT_PATTERNS["emails"]
+
+# Byte sets for the fast path on pure-ASCII documents (the common case). Counting with
+# bytes.translate runs in C; the definitions match Python's str methods / re classes.
+_ASCII = [chr(c) for c in range(128)]
+_ASCII_UPPER = "".join(c for c in _ASCII if c.isupper()).encode()
+_ASCII_ALPHA = "".join(c for c in _ASCII if c.isalpha()).encode()
+_ASCII_DIGIT = "".join(c for c in _ASCII if c.isdigit()).encode()
+_ASCII_SPACE = "".join(c for c in _ASCII if c.isspace()).encode()
+_ASCII_PUNCT = "".join(c for c in _ASCII if not (c.isalnum() or c == "_" or c.isspace())).encode()
+
+
+def _count_bytes(raw: bytes, chars: bytes) -> int:
+    return len(raw) - len(raw.translate(None, chars))
+
+
+def _char_counts(text: str) -> tuple[int, int, int, int, int, int]:
+    """(visible, digits, upper, letters, punctuation, non_ascii) character counts."""
+    if text.isascii():
+        raw = text.encode("ascii")
+        return (
+            len(raw) - _count_bytes(raw, _ASCII_SPACE),
+            _count_bytes(raw, _ASCII_DIGIT),
+            _count_bytes(raw, _ASCII_UPPER),
+            _count_bytes(raw, _ASCII_ALPHA),
+            _count_bytes(raw, _ASCII_PUNCT),
+            0,
+        )
+    return (
+        sum(1 for c in text if not c.isspace()),
+        len(_DIGIT_RE.findall(text)),
+        sum(1 for c in text if c.isupper()),
+        sum(1 for c in text if c.isalpha()),
+        len(_PUNCT_RE.findall(text)),
+        sum(1 for c in text if ord(c) > 127),
+    )
 
 
 def extract_surface_features(texts: pd.Series) -> pd.DataFrame:
     """Compute non-semantic structural & formatting features for every document."""
-    rows: list[dict[str, float]] = []
-    for raw in texts:
-        text = str(raw)
-        n_chars = len(text)
-        denom_chars = max(n_chars, 1)
-        words = text.split()
-        n_words = len(words)
-        denom_words = max(n_words, 1)
-        n_sents = (
-            max(1, len([s for s in _SENT_SPLIT_RE.split(text) if s.strip()])) if n_chars else 0
-        )
-        avg_word_len = sum(len(w) for w in words) / denom_words if n_words else 0.0
-        n_digits = len(_DIGIT_RE.findall(text))
-        n_upper = sum(1 for c in text if c.isupper())
-        n_alpha = max(sum(1 for c in text if c.isalpha()), 1)
-        n_punct = len(_PUNCT_RE.findall(text))
-        n_newlines = text.count("\n")
-        n_non_ascii = sum(1 for c in text if ord(c) > 127)
-        n_url_email = len(ARTIFACT_PATTERNS["urls"].findall(text)) + len(
-            ARTIFACT_PATTERNS["emails"].findall(text)
-        )
-        rows.append(
-            {
-                "char_count": float(n_chars),
-                "word_count": float(n_words),
-                "sentence_count": float(n_sents),
-                "avg_word_len": float(avg_word_len),
-                "digit_ratio": n_digits / denom_chars,
-                "uppercase_ratio": n_upper / n_alpha,
-                "punctuation_ratio": n_punct / denom_chars,
-                "newline_count": float(n_newlines),
-                "non_ascii_ratio": n_non_ascii / denom_chars,
-                "url_email_count": float(n_url_email),
-            }
-        )
-    return pd.DataFrame(rows, index=texts.index)
+    s = texts.astype(str)
+    counts = np.array([_char_counts(t) for t in s], dtype=float).reshape(-1, 6)
+    n_visible, n_digits, n_upper, n_alpha, n_punct, n_non_ascii = counts.T
+    n_chars = s.str.len().to_numpy(dtype=float)
+    denom_chars = np.maximum(n_chars, 1.0)
+    n_words = np.array([len(t.split()) for t in s], dtype=float)
+    n_sents = s.str.count(_SENTENCE_RE.pattern).to_numpy(dtype=float)
+    n_sents = np.where(n_chars > 0, np.maximum(n_sents, 1.0), 0.0)
 
+    # URL/e-mail regexes are slow per character, so only run them where they can match.
+    url_candidates = s.str.contains("://", regex=False) | s.str.contains("www.", regex=False)
+    url_count = s.where(url_candidates, "").str.count(_URL_RE.pattern, flags=_URL_RE.flags)
+    email_count = s.where(s.str.contains("@", regex=False), "").str.count(
+        _EMAIL_RE.pattern, flags=_EMAIL_RE.flags
+    )
 
-def _safe_cv_splits(y: np.ndarray, max_splits: int = 5) -> int:
-    min_class = int(min((y == 1).sum(), (y == 0).sum()))
-    return max(2, min(max_splits, min_class))
+    return pd.DataFrame(
+        {
+            "char_count": n_chars,
+            "word_count": n_words,
+            "sentence_count": n_sents,
+            "avg_word_len": np.where(n_words > 0, n_visible / np.maximum(n_words, 1.0), 0.0),
+            "digit_ratio": n_digits / denom_chars,
+            "uppercase_ratio": n_upper / np.maximum(n_alpha, 1.0),
+            "punctuation_ratio": n_punct / denom_chars,
+            "newline_count": s.str.count("\n").to_numpy(dtype=float),
+            "non_ascii_ratio": n_non_ascii / denom_chars,
+            "url_email_count": (url_count + email_count).to_numpy(dtype=float),
+        },
+        index=texts.index,
+    )
 
 
 def compute_metadata_canary_auc(
@@ -85,29 +109,13 @@ def compute_metadata_canary_auc(
     y: np.ndarray,
     random_state: int = 42,
 ) -> tuple[float, np.ndarray]:
-    """Run leak-free stratified CV of a metadata-only LogisticRegression canary."""
-    X = surface_df.to_numpy(dtype=float)
-    n_splits = _safe_cv_splits(y)
-    if len(y) < 4 or min((y == 1).sum(), (y == 0).sum()) < 2:
-        return 0.5, np.zeros(X.shape[1])
+    """Leak-free stratified CV ROC-AUC and mean coefficients of the metadata-only canary."""
+    canary = cached_metadata_canary(None, surface_df, y, random_state=random_state)
+    return canary.auc, canary.coefs
 
-    cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
-    oof = np.zeros(len(y), dtype=float)
-    coefs = np.zeros(X.shape[1], dtype=float)
 
-    for tr, va in cv.split(X, y):
-        pipe = Pipeline(
-            [
-                ("scaler", StandardScaler()),
-                ("clf", LogisticRegression(max_iter=1000, C=1.0, random_state=random_state)),
-            ]
-        )
-        pipe.fit(X[tr], y[tr])
-        oof[va] = pipe.predict_proba(X[va])[:, 1]
-        coefs += pipe.named_steps["clf"].coef_[0] / n_splits
-
-    auc = float(roc_auc_score(y, oof))
-    return auc, coefs
+def _auc(y: np.ndarray, proba: np.ndarray) -> float:
+    return float(roc_auc_score(y, proba))
 
 
 def run_surface_audit(
@@ -115,12 +123,14 @@ def run_surface_audit(
     surface_df: pd.DataFrame | None = None,
     random_state: int = 42,
     sample_n: int = 3000,
+    cache: BaselineCache | None = None,
 ) -> DiagnosticResult:
     """Audit non-semantic structural features and train a metadata-only leakage canary."""
     feat_df = surface_df if surface_df is not None else extract_surface_features(dataset.texts)
     y = dataset.y
 
-    canary_auc, mean_coefs = compute_metadata_canary_auc(feat_df, y, random_state=random_state)
+    canary: CanaryResult = cached_metadata_canary(cache, feat_df, y, random_state=random_state)
+    canary_auc, mean_coefs = canary.auc, canary.coefs
 
     rows = []
     pos_mask = y == 1
@@ -327,53 +337,6 @@ def run_pattern_audit(
     )
 
 
-def _cv_text_auc(
-    texts: pd.Series,
-    y: np.ndarray,
-    stopwords: frozenset[str],
-    random_state: int = 42,
-    mask_top_k_in_fold: int = 0,
-) -> float:
-    """Leak-free stratified CV ROC-AUC of TF-IDF + LogisticRegression."""
-    if len(y) < 4 or min((y == 1).sum(), (y == 0).sum()) < 2:
-        return 0.5
-
-    n_splits = _safe_cv_splits(y)
-    cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
-    stop_list = sorted(stopwords) if stopwords else None
-    oof = np.zeros(len(y), dtype=float)
-    text_arr = texts.to_numpy()
-
-    for tr, va in cv.split(text_arr, y):
-        vec = TfidfVectorizer(
-            ngram_range=(1, 2),
-            stop_words=stop_list,
-            min_df=2 if len(tr) >= 15 else 1,
-            max_features=8000,
-        )
-        try:
-            X_tr = vec.fit_transform(text_arr[tr])
-            X_va = vec.transform(text_arr[va])
-        except ValueError:
-            oof[va] = 0.5
-            continue
-
-        if mask_top_k_in_fold > 0 and X_tr.shape[1] > mask_top_k_in_fold:
-            probe = LogisticRegression(max_iter=1000, C=1.0, random_state=random_state)
-            probe.fit(X_tr, y[tr])
-            top_idx = np.argsort(np.abs(probe.coef_[0]))[::-1][:mask_top_k_in_fold]
-            keep_mask = np.ones(X_tr.shape[1], dtype=bool)
-            keep_mask[top_idx] = False
-            X_tr = X_tr[:, keep_mask]
-            X_va = X_va[:, keep_mask]
-
-        clf = LogisticRegression(max_iter=1000, C=1.0, random_state=random_state)
-        clf.fit(X_tr, y[tr])
-        oof[va] = clf.predict_proba(X_va)[:, 1]
-
-    return float(roc_auc_score(y, oof))
-
-
 def run_shortcut_ablation(
     dataset: ValidatedDataset,
     stopwords: frozenset[str] = frozenset(),
@@ -382,18 +345,27 @@ def run_shortcut_ablation(
     boundary_tokens: int = 5,
     surface_df: pd.DataFrame | None = None,
     random_state: int = 42,
+    cache: BaselineCache | None = None,
 ) -> DiagnosticResult:
     """Measure CV ROC-AUC sensitivity when masking dates, digits, headers/footers, and top-K terms."""
     texts = dataset.texts
     y = dataset.y
 
-    base_auc = _cv_text_auc(texts, y, stopwords=stopwords, random_state=random_state)
+    def _cv_text_auc(variant: pd.Series, mask_top_k_in_fold: int = 0) -> float:
+        return _auc(
+            y,
+            oof_text_baseline(
+                variant,
+                y,
+                stopwords,
+                mask_top_k_in_fold=mask_top_k_in_fold,
+                random_state=random_state,
+            ),
+        )
 
-    no_dates = texts.str.replace(_DATE_STRIP_RE, " ", regex=True)
-    no_dates_auc = _cv_text_auc(no_dates, y, stopwords=stopwords, random_state=random_state)
-
-    no_digits = texts.str.replace(r"\d+", " ", regex=True)
-    no_digits_auc = _cv_text_auc(no_digits, y, stopwords=stopwords, random_state=random_state)
+    base_auc = _auc(y, cached_text_baseline(cache, texts, y, stopwords, random_state=random_state))
+    no_dates_auc = _cv_text_auc(strip_dates(texts))
+    no_digits_auc = _cv_text_auc(texts.str.replace(r"\d+", " ", regex=True))
 
     def _strip_boundaries(s: str) -> str:
         toks = s.split()
@@ -402,18 +374,11 @@ def run_shortcut_ablation(
         return " ".join(toks[boundary_tokens:-boundary_tokens])
 
     no_bounds = texts.apply(_strip_boundaries)
-    no_bounds_auc = _cv_text_auc(no_bounds, y, stopwords=stopwords, random_state=random_state)
-
-    no_topk_auc = _cv_text_auc(
-        texts,
-        y,
-        stopwords=stopwords,
-        random_state=random_state,
-        mask_top_k_in_fold=top_k_terms,
-    )
+    no_bounds_auc = _cv_text_auc(no_bounds)
+    no_topk_auc = _cv_text_auc(texts, mask_top_k_in_fold=top_k_terms)
 
     feat_df = surface_df if surface_df is not None else extract_surface_features(texts)
-    meta_auc, _ = compute_metadata_canary_auc(feat_df, y, random_state=random_state)
+    meta_auc = cached_metadata_canary(cache, feat_df, y, random_state=random_state).auc
 
     scenarios: list[dict[str, object]] = [
         {
@@ -450,7 +415,7 @@ def run_shortcut_ablation(
 
     if exclude_terms:
         masked = mask_terms_series(texts, exclude_terms)
-        masked_auc = _cv_text_auc(masked, y, stopwords=stopwords, random_state=random_state)
+        masked_auc = _cv_text_auc(masked)
         scenarios.append(
             {
                 "scenario": "Without Custom exclude_terms",

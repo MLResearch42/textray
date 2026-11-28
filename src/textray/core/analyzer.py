@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+import sys
+import time
+import traceback
+import warnings
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
 
-from textray.core.result import DiagnosticResult
+from textray.core.cv import BaselineCache
+from textray.core.result import DiagnosticResult, DiagnosticWarning
 from textray.core.text_utils import merge_exclude_terms, resolve_stopwords
 from textray.core.validation import ValidatedDataset, validate_inputs
 from textray.diagnostics.artifacts import (
@@ -22,6 +27,7 @@ from textray.diagnostics.duplicates import run_duplicates
 from textray.diagnostics.embeddings import (
     DEFAULT_EMBEDDING_MODEL,
     ProjectionMethod,
+    embedding_sample_size,
     run_embedding_map,
 )
 from textray.diagnostics.lexical import (
@@ -41,7 +47,6 @@ from textray.diagnostics.pos import PosBackend, run_pos_distribution
 from textray.diagnostics.summary import run_summary
 from textray.diagnostics.surrogates import run_decision_tree, run_linear_drivers
 from textray.report.builder import build_html_report
-from textray.visuals.theme import register_theme
 
 
 class TextRay:
@@ -64,7 +69,14 @@ class TextRay:
         exclude_terms: Iterable[str] | None = None,
         random_state: int = 42,
     ) -> None:
-        register_theme()
+        """
+        Parameters
+        ----------
+        stopwords:
+            ``"english"`` (default, scikit-learn's 318 words), ``"short"`` (~40 function
+            words; keeps negations and pronouns), ``"long"`` (``"english"`` plus contractions
+            and conversational filler), ``None`` for no removal, or your own list of words.
+        """
         self.dataset: ValidatedDataset = validate_inputs(
             df=df,
             text_col=text_col,
@@ -82,7 +94,9 @@ class TextRay:
 
         # Internal lazy caches
         self._surface_df: pd.DataFrame | None = None
-        self._embedding_cache: dict[tuple[str, bool, tuple[str, ...]], tuple[np.ndarray, str]] = {}
+        self._embedding_cache: dict[tuple[Any, ...], tuple[np.ndarray, np.ndarray, str]] = {}
+        # Shared CV baselines (TF-IDF, BoW, metadata canary) reused across diagnostics
+        self._baselines = BaselineCache()
 
     @property
     def pos_name(self) -> str:
@@ -134,14 +148,25 @@ class TextRay:
         view: Literal["bars", "scatter", "both"] = "bars",
         exclude_terms: Iterable[str] | None = None,
         min_df: int = 2,
+        stopwords: str | Iterable[str] | None = "default",
     ) -> DiagnosticResult:
-        """Side-by-side diverging charts & statistics for unigrams, bigrams, and trigrams."""
+        """Side-by-side diverging charts & statistics for unigrams, bigrams, and trigrams.
+
+        ``stopwords`` overrides the analyzer's list for this call only: ``"short"``,
+        ``"english"``, ``"long"``, ``None`` or a custom list. ``"default"`` keeps the
+        analyzer's setting.
+        """
+        call_stopwords = (
+            self.stopwords
+            if isinstance(stopwords, str) and stopwords == "default"
+            else resolve_stopwords(stopwords)
+        )
         return run_dividing_terms(
             dataset=self.dataset,
             ngrams=ngrams,
             metric=metric,
             top_n=top_n,
-            stopwords=self.stopwords,
+            stopwords=call_stopwords,
             exclude_terms=self._effective_exclude(exclude_terms),
             view=view,
             min_df=min_df,
@@ -229,6 +254,7 @@ class TextRay:
             surface_df=self._get_surface_df(),
             random_state=self.random_state,
             sample_n=sample_n,
+            cache=self._baselines,
         )
 
     def pattern_audit(self, boundary_tokens: int = 5) -> DiagnosticResult:
@@ -254,14 +280,26 @@ class TextRay:
             boundary_tokens=boundary_tokens,
             surface_df=self._get_surface_df(),
             random_state=self.random_state,
+            cache=self._baselines,
         )
 
-    def duplicates(self, near_threshold: float = 0.95, max_pairs: int = 2000) -> DiagnosticResult:
-        """Detect exact/near duplicates, opposite-label conflicts, and cross-split leakage."""
+    def duplicates(
+        self,
+        near_threshold: float = 0.95,
+        max_pairs: int = 2000,
+        flag_conflicts: bool = True,
+    ) -> DiagnosticResult:
+        """Detect exact/near duplicates, opposite-label conflicts, and cross-split leakage.
+
+        Counts cover every pair; ``max_pairs`` only limits the rows listed in ``.data``.
+        ``flag_conflicts=True`` raises a critical warning for contradictory pairs (same text,
+        opposite labels) and lists every document involved in ``.extras["conflicting_docs"]``.
+        """
         return run_duplicates(
             dataset=self.dataset,
             near_threshold=near_threshold,
             max_pairs=max_pairs,
+            flag_conflicts=flag_conflicts,
         )
 
     # ------------------------------------------------------------------
@@ -316,18 +354,28 @@ class TextRay:
         model: str | Any = DEFAULT_EMBEDDING_MODEL,
         embeddings: np.ndarray | None = None,
         normalize: bool = True,
-        outlier_quantile: float = 0.05,
+        outlier_quantile: float = 0.0,
         metric: Literal["cosine", "euclidean"] = "cosine",
         sample_n: int = 5000,
         show_density: bool = False,
         exclude_terms: Iterable[str] | None = None,
+        percent_rows_embed: float | None = None,
     ) -> DiagnosticResult:
-        """Interactive 2D UMAP/t-SNE/PCA semantic map with outlier trimming and class isolation."""
+        """Interactive 2D UMAP/t-SNE/PCA semantic map with class isolation.
+
+        Only a class-stratified sample is embedded: ``percent_rows_embed`` percent of rows
+        (0-100] when given, otherwise up to ``sample_n`` rows. The default ``model`` is
+        ``"tfidf-svd"``, which needs no download; pass a sentence-transformers model name or
+        local path for neural embeddings. ``outlier_quantile`` > 0 hides the furthest points.
+        """
         eff_exclude = self._effective_exclude(exclude_terms)
+        n_embed = embedding_sample_size(len(self.dataset.texts), sample_n, percent_rows_embed)
+        model_key = str(model) if isinstance(model, (str, Path)) else f"obj:{id(model)}"
         cache_key = (
-            model if isinstance(model, str) else f"obj:{id(model)}",
+            model_key,
             normalize,
             eff_exclude,
+            n_embed,
         )
         cached = self._embedding_cache.get(cache_key) if embeddings is None else None
 
@@ -345,8 +393,9 @@ class TextRay:
             exclude_terms=eff_exclude,
             cached_embeddings=cached,
             random_state=self.random_state,
+            percent_rows_embed=percent_rows_embed,
         )
-        if embeddings is None:
+        if embeddings is None and computed[1].shape[0] > 0:
             self._embedding_cache[cache_key] = computed
         return result
 
@@ -357,13 +406,19 @@ class TextRay:
         self,
         top_n: int = 15,
         exclude_terms: Iterable[str] | None = None,
+        eval_splits: Sequence[str] | None = None,
     ) -> DiagnosticResult:
-        """Slice TP/FP/TN/FN outcomes and find n-grams driving False Positives & False Negatives."""
+        """Slice TP/FP/TN/FN outcomes and find n-grams driving False Positives & False Negatives.
+
+        With ``split_col``, only non-training rows are scored unless ``eval_splits`` names
+        the splits to use (e.g. ``["test"]``).
+        """
         return run_error_analysis(
             dataset=self.dataset,
             top_n=top_n,
             stopwords=self.stopwords,
             exclude_terms=self._effective_exclude(exclude_terms),
+            eval_splits=eval_splits,
         )
 
     def label_issues(self, top_n: int = 25) -> DiagnosticResult:
@@ -373,15 +428,22 @@ class TextRay:
             top_n=top_n,
             stopwords=self.stopwords,
             random_state=self.random_state,
+            cache=self._baselines,
         )
 
-    def model_vs_baseline(self) -> DiagnosticResult:
-        """Benchmark user predictions against metadata canary, BoW, and TF-IDF baselines."""
+    def model_vs_baseline(self, eval_splits: Sequence[str] | None = None) -> DiagnosticResult:
+        """Benchmark user predictions against metadata canary, BoW, and TF-IDF baselines.
+
+        With ``split_col``, every model is scored on non-training rows only, unless
+        ``eval_splits`` names the splits to use (e.g. ``["test"]``).
+        """
         return run_model_vs_baseline(
             dataset=self.dataset,
             stopwords=self.stopwords,
             surface_df=self._get_surface_df(),
             random_state=self.random_state,
+            cache=self._baselines,
+            eval_splits=eval_splits,
         )
 
     # ------------------------------------------------------------------
@@ -396,51 +458,134 @@ class TextRay:
         include_pos: bool = True,
         embedding_method: ProjectionMethod = "umap",
         embedding_model: str | Any = DEFAULT_EMBEDDING_MODEL,
-        outlier_quantile: float = 0.05,
+        outlier_quantile: float = 0.0,
+        percent_rows_embed: float | None = None,
+        inline_js: bool = True,
+        progress: bool = True,
     ) -> str:
-        """Run the full diagnostic suite and generate a self-contained interactive HTML report."""
-        results: list[DiagnosticResult] = [
-            self.summary(),
-            self.dividing_terms(ngrams=(1, 2, 3), view="both"),
-            self.surface_audit(),
-            self.pattern_audit(),
-            self.shortcut_ablation(),
-            self.duplicates(),
-            self.decision_tree(),
-            self.linear_drivers(),
-            self.term_frequency(compare_stopwords=True),
-            self.dispersion(mode="document"),
-            self.word_correlation(mode="all"),
-            self.label_issues(),
+        """Run the full diagnostic suite and generate a self-contained interactive HTML report.
+
+        A section that raises is shown as an error card instead of stopping the report.
+        ``progress=True`` prints one line per section with its run time. ``inline_js=True``
+        embeds the chart JavaScript so the file works offline; ``False`` loads it from a CDN
+        (smaller file, needs internet to view).
+        """
+        steps: list[tuple[str, str, Callable[[], DiagnosticResult]]] = [
+            ("summary", "Corpus Summary", self.summary),
+            (
+                "dividing_terms",
+                "Class-Dividing Terms",
+                lambda: self.dividing_terms(ngrams=(1, 2, 3), view="both"),
+            ),
+            ("surface_audit", "Surface & Metadata Leakage Audit", self.surface_audit),
+            ("pattern_audit", "Pattern & Positional Boundary Audit", self.pattern_audit),
+            ("shortcut_ablation", "Shortcut Sensitivity Ablation", self.shortcut_ablation),
+            ("duplicates", "Duplicate & Leakage Audit", self.duplicates),
+            ("decision_tree", "Decision Tree Surrogate", self.decision_tree),
+            ("linear_drivers", "Linear Feature Drivers", self.linear_drivers),
+            (
+                "term_frequency",
+                "Token Frequency Distribution",
+                lambda: self.term_frequency(compare_stopwords=True),
+            ),
+            ("dispersion", "Lexical Dispersion", lambda: self.dispersion(mode="document")),
+            (
+                "word_correlation",
+                "Word Co-Occurrence Correlation",
+                lambda: self.word_correlation(mode="all"),
+            ),
+            ("label_issues", "Suspected Label Noise", self.label_issues),
         ]
-
         if include_pos:
-            results.append(self.pos_distribution())
-
+            steps.append(("pos_distribution", "Part-of-Speech Distribution", self.pos_distribution))
         if include_embeddings:
-            results.append(
-                self.embedding_map(
-                    method=embedding_method,
-                    model=embedding_model,
-                    outlier_quantile=outlier_quantile,
+            steps.append(
+                (
+                    "embedding_map",
+                    "Semantic Embedding Map",
+                    lambda: self.embedding_map(
+                        method=embedding_method,
+                        model=embedding_model,
+                        outlier_quantile=outlier_quantile,
+                        percent_rows_embed=percent_rows_embed,
+                    ),
                 )
             )
-
         if self.has_predictions:
-            results.append(self.error_analysis())
-            results.append(self.model_vs_baseline())
+            steps.append(("error_analysis", "Model Error Analysis", self.error_analysis))
+            steps.append(("model_vs_baseline", "Model vs. Baselines", self.model_vs_baseline))
+
+        results: list[DiagnosticResult] = []
+        n_steps = len(steps)
+        report_start = time.perf_counter()
+        for i, (name, label, run) in enumerate(steps, start=1):
+            if progress:
+                print(
+                    f"[textray {i:>2}/{n_steps}] {label} ...", end="", file=sys.stderr, flush=True
+                )
+            started = time.perf_counter()
+            try:
+                result = run()
+                status = f"done in {time.perf_counter() - started:.1f}s"
+            except Exception as exc:  # one broken section must not lose the whole report
+                result = _failed_section_result(name, label, exc)
+                status = f"FAILED ({type(exc).__name__}: {exc})"
+            if progress:
+                print(f" {status}", file=sys.stderr, flush=True)
+            if result.error is not None:
+                warnings.warn(
+                    f"textray report: section '{name}' failed and is shown as an error card: "
+                    f"{result.error}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            results.append(result)
 
         report_title = (
             title or f"Binary Text Classification Audit: {self.pos_name} vs {self.neg_name}"
         )
-        return build_html_report(
+        html_out = build_html_report(
             results=results,
             title=report_title,
             pos_name=self.pos_name,
             neg_name=self.neg_name,
             n_docs=len(self.dataset.texts),
             output_path=path,
+            inline_js=inline_js,
         )
+        if progress:
+            where = f" -> {path}" if path is not None else ""
+            print(
+                f"[textray] report built in {time.perf_counter() - report_start:.1f}s{where}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return html_out
+
+
+def _failed_section_result(name: str, label: str, exc: BaseException) -> DiagnosticResult:
+    """Placeholder result rendered as an error card when a report section raises."""
+    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)[-3:])
+    return DiagnosticResult(
+        name=name,
+        title=f"{label} (failed)",
+        chart=None,
+        data=pd.DataFrame(),
+        metrics={},
+        warnings=[
+            DiagnosticWarning(
+                severity="warning",
+                category="Section Failed",
+                message=(
+                    f"This check could not run: {type(exc).__name__}: {exc}. "
+                    "The rest of the report is unaffected."
+                ),
+                evidence={"error_type": type(exc).__name__, "traceback": tb},
+            )
+        ],
+        description="",
+        error=f"{type(exc).__name__}: {exc}",
+    )
 
 
 def analyze(

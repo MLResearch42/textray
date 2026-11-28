@@ -8,11 +8,12 @@ from typing import Literal
 
 import numpy as np
 import pandas as pd
-from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
+from sklearn.feature_extraction.text import CountVectorizer, TfidfTransformer
 
 from textray.core.result import DiagnosticResult, DiagnosticWarning
 from textray.core.text_utils import (
     ARTIFACT_PATTERNS,
+    VECTORIZER_TOKEN_PATTERN,
     mask_terms_series,
     truncate_snippet,
 )
@@ -50,7 +51,7 @@ def compute_dividing_terms_table(
         stop_words=stop_list,
         min_df=effective_min_df,
         max_features=max_features,
-        token_pattern=r"(?u)\b[a-zA-Z0-9][a-zA-Z0-9'_]+\b",
+        token_pattern=VECTORIZER_TOKEN_PATTERN,
     )
     try:
         X_counts = cv.fit_transform(cleaned)
@@ -110,11 +111,9 @@ def compute_dividing_terms_table(
     variance = (1.0 / num_pos) + (1.0 / num_neg)
     log_odds_z = delta / np.sqrt(variance)
 
-    # 2. Mean TF-IDF difference
-    tv = TfidfVectorizer(
-        vocabulary=cv.vocabulary_, token_pattern=cv.token_pattern, ngram_range=ngram_range
-    )
-    X_tfidf = tv.fit_transform(cleaned)
+    # 2. Mean TF-IDF difference. Built from the same count matrix, so n-grams that span a
+    # removed stopword (e.g. "urgent [the] outage") get the same tokens as the counts above.
+    X_tfidf = TfidfTransformer().fit_transform(X_counts)
     pos_tfidf = np.asarray(X_tfidf[pos_mask].mean(axis=0)).ravel()
     neg_tfidf = np.asarray(X_tfidf[neg_mask].mean(axis=0)).ravel()
     tfidf_diff = pos_tfidf - neg_tfidf
@@ -320,7 +319,7 @@ def run_term_frequency(
     def _freq_table(stop_words_set: frozenset[str], stage: str) -> pd.DataFrame:
         cv = CountVectorizer(
             stop_words=sorted(stop_words_set) if stop_words_set else None,
-            token_pattern=r"(?u)\b[a-zA-Z0-9][a-zA-Z0-9'_]+\b",
+            token_pattern=VECTORIZER_TOKEN_PATTERN,
             max_features=10000,
         )
         try:
@@ -564,7 +563,7 @@ def run_word_correlation(
     cv = CountVectorizer(
         vocabulary=target_terms,
         binary=True,
-        token_pattern=r"(?u)\b[a-zA-Z0-9][a-zA-Z0-9'_]+\b",
+        token_pattern=VECTORIZER_TOKEN_PATTERN,
     )
     X_bin = cv.fit_transform(cleaned).toarray().astype(float)
 

@@ -43,8 +43,8 @@ dependencies = [
     "scikit-learn>=1.3",
     "altair>=5.2",
     "jinja2>=3.1",
-    "nltk>=3.8",
-    "spacy>=3.7",
+    # Embeds the Vega JavaScript in reports so they render offline; also PNG/SVG export.
+    "vl-convert-python>=1.8",
 ]
 
 [project.optional-dependencies]
@@ -52,11 +52,17 @@ embeddings = [
     "umap-learn>=0.5.5",
     "sentence-transformers>=2.6",
 ]
+# Part-of-speech tagging backends. Without them pos_distribution() uses a built-in tagger.
+pos = [
+    "spacy>=3.7",
+    "nltk>=3.8",
+]
+# Kept for backwards compatibility: vl-convert-python is now a core dependency.
 export = [
-    "vl-convert-python>=1.3",
+    "vl-convert-python>=1.8",
 ]
 all = [
-    "textray[embeddings,export]",
+    "textray[embeddings,pos]",
 ]
 dev = [
     "pytest>=8.0",

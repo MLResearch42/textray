@@ -1,5 +1,5 @@
 """Self-contained HTML diagnostic report builder."""
 
-from textray.report.builder import build_html_report
+from textray.report.builder import ReportHTML, build_html_report
 
-__all__ = ["build_html_report"]
+__all__ = ["ReportHTML", "build_html_report"]

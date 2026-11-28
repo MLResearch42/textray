@@ -2,23 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 import numpy as np
 import pandas as pd
-from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
-from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, roc_auc_score
-from sklearn.model_selection import StratifiedKFold
 
+from textray.core.cv import BaselineCache, cached_metadata_canary, cached_text_baseline
 from textray.core.result import DiagnosticResult, DiagnosticWarning, Severity
 from textray.core.text_utils import truncate_snippet
 from textray.core.validation import ValidatedDataset
-from textray.diagnostics.artifacts import (
-    _safe_cv_splits,
-    compute_metadata_canary_auc,
-    extract_surface_features,
-)
+from textray.diagnostics.artifacts import extract_surface_features
 from textray.diagnostics.lexical import compute_dividing_terms_table
 from textray.visuals.error_charts import (
     build_error_analysis_chart,
@@ -36,16 +30,78 @@ def _require_predictions(dataset: ValidatedDataset, method_name: str) -> np.ndar
     return dataset.y_pred
 
 
+TRAIN_SPLIT_NAMES = frozenset({"train", "training", "trn", "fit"})
+
+
+def evaluation_mask(
+    dataset: ValidatedDataset, eval_splits: Sequence[str] | None = None
+) -> tuple[np.ndarray, str, list[DiagnosticWarning]]:
+    """Rows on which to score the user's predictions.
+
+    Without ``split_col`` every row is used. With it, rows whose split is in ``eval_splits``
+    are used; by default that is every split not named like a training split ("train",
+    "training", "trn", "fit"), so in-sample training predictions don't inflate the metrics.
+    """
+    n = len(dataset.y)
+    warnings: list[DiagnosticWarning] = []
+    if dataset.splits is None:
+        if eval_splits:
+            raise ValueError("eval_splits was given but the analyzer has no split_col.")
+        return np.ones(n, dtype=bool), "all rows", warnings
+
+    split_vals = dataset.splits.to_numpy().astype(str)
+    if eval_splits:
+        wanted = {str(v) for v in eval_splits}
+        mask = np.isin(split_vals, list(wanted))
+        if not mask.any():
+            raise ValueError(
+                f"No rows have a split in {sorted(wanted)}. "
+                f"Available splits: {sorted(set(split_vals))}."
+            )
+        return mask, ", ".join(sorted(wanted)), warnings
+
+    is_train = np.array([v.strip().lower() in TRAIN_SPLIT_NAMES for v in split_vals])
+    if is_train.all():
+        warnings.append(
+            DiagnosticWarning(
+                severity="warning",
+                category="In-Sample Model Metrics",
+                message=(
+                    "Every row is in a training split, so model metrics are computed on rows the "
+                    "model was trained on and are likely optimistic. Pass eval_splits=[...] to choose."
+                ),
+            )
+        )
+        return np.ones(n, dtype=bool), "all rows (training only)", warnings
+    if not is_train.any():
+        return np.ones(n, dtype=bool), "all rows", warnings
+    label = ", ".join(sorted(set(split_vals[~is_train])))
+    return ~is_train, label, warnings
+
+
+def _safe_auc(y: np.ndarray, proba: np.ndarray | None) -> float:
+    if proba is None or len(np.unique(y)) < 2:
+        return float("nan")
+    return float(roc_auc_score(y, proba))
+
+
 def run_error_analysis(
     dataset: ValidatedDataset,
     top_n: int = 15,
     stopwords: frozenset[str] = frozenset(),
     exclude_terms: Iterable[str] | None = None,
+    eval_splits: Sequence[str] | None = None,
 ) -> DiagnosticResult:
-    """Slice predictions into TP/FP/TN/FN and surface terms driving False Positives & False Negatives."""
-    y = dataset.y
-    y_pred = _require_predictions(dataset, "error_analysis")
-    y_proba = dataset.y_proba
+    """Slice predictions into TP/FP/TN/FN and surface terms driving False Positives & False Negatives.
+
+    With ``split_col``, only evaluation rows are used (see :func:`evaluation_mask`).
+    """
+    all_pred = _require_predictions(dataset, "error_analysis")
+    eval_mask, eval_label, split_warnings = evaluation_mask(dataset, eval_splits)
+    y = dataset.y[eval_mask]
+    y_pred = all_pred[eval_mask]
+    y_proba = dataset.y_proba[eval_mask] if dataset.y_proba is not None else None
+    eval_texts = dataset.texts[eval_mask].reset_index(drop=True)
 
     tp_mask = (y == 1) & (y_pred == 1)
     fp_mask = (y == 0) & (y_pred == 1)
@@ -62,7 +118,8 @@ def run_error_analysis(
     prec = float(precision_score(y, y_pred, zero_division=0))
     rec = float(recall_score(y, y_pred, zero_division=0))
     f1 = float(f1_score(y, y_pred, zero_division=0))
-    auc = float(roc_auc_score(y, y_proba)) if y_proba is not None else None
+    auc_val = _safe_auc(y, y_proba)
+    auc = None if np.isnan(auc_val) else auc_val
 
     confusion_df = pd.DataFrame(
         [
@@ -78,7 +135,7 @@ def run_error_analysis(
     if n_fp >= 2 and n_tn >= 2:
         neg_slice = fp_mask | tn_mask
         fp_tbl = compute_dividing_terms_table(
-            texts=dataset.texts.loc[neg_slice].reset_index(drop=True),
+            texts=eval_texts.loc[neg_slice].reset_index(drop=True),
             y=fp_mask[neg_slice].astype(np.int8),
             pos_name="FP",
             neg_name="TN",
@@ -96,7 +153,7 @@ def run_error_analysis(
     if n_fn >= 2 and n_tp >= 2:
         pos_slice = fn_mask | tp_mask
         fn_tbl = compute_dividing_terms_table(
-            texts=dataset.texts.loc[pos_slice].reset_index(drop=True),
+            texts=eval_texts.loc[pos_slice].reset_index(drop=True),
             y=fn_mask[pos_slice].astype(np.int8),
             pos_name="FN",
             neg_name="TP",
@@ -109,9 +166,8 @@ def run_error_analysis(
         fn_terms_df = fn_tbl[fn_tbl["score"] > 0].head(top_n).copy()
         fn_terms_df["error_slice"] = "False Negative Drivers (FN vs TP)"
 
-    combined_terms = pd.concat(
-        [df for df in [fp_terms_df, fn_terms_df] if not df.empty], ignore_index=True
-    )
+    term_tables = [df for df in [fp_terms_df, fn_terms_df] if not df.empty]
+    combined_terms = pd.concat(term_tables, ignore_index=True) if term_tables else pd.DataFrame()
 
     proba_df = pd.DataFrame()
     if y_proba is not None:
@@ -120,7 +176,7 @@ def run_error_analysis(
         )
         proba_df = pd.DataFrame({"outcome": outcome_arr, "y_proba": y_proba})
 
-    warnings: list[DiagnosticWarning] = []
+    warnings: list[DiagnosticWarning] = list(split_warnings)
     if n_fp > 0 and n_fn > 0:
         ratio = max(n_fp, n_fn) / min(n_fp, n_fn)
         if ratio >= 2.5:
@@ -161,6 +217,8 @@ def run_error_analysis(
         "f1": round(f1, 4),
         "n_fp": n_fp,
         "n_fn": n_fn,
+        "eval_rows": int(eval_mask.sum()),
+        "eval_splits": eval_label,
     }
     if auc is not None:
         metrics["roc_auc"] = round(auc, 4)
@@ -180,55 +238,12 @@ def run_error_analysis(
     )
 
 
-def _oof_baseline_proba(
-    texts: pd.Series,
-    y: np.ndarray,
-    stopwords: frozenset[str],
-    ngram_range: tuple[int, int] = (1, 2),
-    use_tfidf: bool = True,
-    random_state: int = 42,
-) -> np.ndarray:
-    n_docs = len(y)
-    if n_docs < 4 or min((y == 1).sum(), (y == 0).sum()) < 2:
-        return np.full(n_docs, 0.5)
-
-    n_splits = _safe_cv_splits(y)
-    cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
-    stop_list = sorted(stopwords) if stopwords else None
-    arr = texts.to_numpy()
-    oof = np.zeros(n_docs, dtype=float)
-
-    for tr, va in cv.split(arr, y):
-        if use_tfidf:
-            vec: TfidfVectorizer | CountVectorizer = TfidfVectorizer(
-                ngram_range=ngram_range,
-                stop_words=stop_list,
-                min_df=2 if len(tr) >= 15 else 1,
-                max_features=10000,
-            )
-        else:
-            vec = CountVectorizer(
-                ngram_range=ngram_range,
-                stop_words=stop_list,
-                min_df=2 if len(tr) >= 15 else 1,
-                max_features=10000,
-            )
-        try:
-            X_tr = vec.fit_transform(arr[tr])
-            X_va = vec.transform(arr[va])
-            clf = LogisticRegression(max_iter=1000, C=1.0, random_state=random_state)
-            clf.fit(X_tr, y[tr])
-            oof[va] = clf.predict_proba(X_va)[:, 1]
-        except ValueError:
-            oof[va] = 0.5
-    return oof
-
-
 def run_label_issues(
     dataset: ValidatedDataset,
     top_n: int = 25,
     stopwords: frozenset[str] = frozenset(),
     random_state: int = 42,
+    cache: BaselineCache | None = None,
 ) -> DiagnosticResult:
     """Rank highest-confidence disagreements to surface likely mislabeled documents."""
     y = dataset.y
@@ -236,14 +251,7 @@ def run_label_issues(
         probs = dataset.y_proba
         source = "user y_proba"
     else:
-        probs = _oof_baseline_proba(
-            dataset.texts,
-            y,
-            stopwords=stopwords,
-            ngram_range=(1, 2),
-            use_tfidf=True,
-            random_state=random_state,
-        )
+        probs = cached_text_baseline(cache, dataset.texts, y, stopwords, random_state=random_state)
         source = "5-fold CV TF-IDF baseline"
 
     # Self-confidence disagreement: probability assigned to the OPPOSITE class of the given label
@@ -321,67 +329,51 @@ def run_model_vs_baseline(
     stopwords: frozenset[str] = frozenset(),
     surface_df: pd.DataFrame | None = None,
     random_state: int = 42,
+    cache: BaselineCache | None = None,
+    eval_splits: Sequence[str] | None = None,
 ) -> DiagnosticResult:
-    """Benchmark user's model against simple metadata and bag-of-words baselines."""
-    y = dataset.y
-    y_pred = _require_predictions(dataset, "model_vs_baseline")
-    y_proba = dataset.y_proba
+    """Benchmark user's model against simple metadata and bag-of-words baselines.
+
+    Baselines are out-of-fold over the whole corpus. Every model, yours included, is scored
+    on the same evaluation rows: with ``split_col`` that excludes training rows by default.
+    """
+    y_all = dataset.y
+    pred_all = _require_predictions(dataset, "model_vs_baseline")
+    eval_mask, eval_label, split_warnings = evaluation_mask(dataset, eval_splits)
 
     feat_df = surface_df if surface_df is not None else extract_surface_features(dataset.texts)
-    meta_auc, _ = compute_metadata_canary_auc(feat_df, y, random_state=random_state)
-
-    # Compute OOF probabilities for Metadata, Unigram BoW, and TF-IDF (1-2)-gram
-    bow_proba = _oof_baseline_proba(
+    canary = cached_metadata_canary(cache, feat_df, y_all, random_state=random_state)
+    bow_all = cached_text_baseline(
+        cache,
         dataset.texts,
-        y,
-        stopwords=stopwords,
-        ngram_range=(1, 1),
+        y_all,
+        stopwords,
         use_tfidf=False,
+        ngram_range=(1, 1),
         random_state=random_state,
     )
-    tfidf_proba = _oof_baseline_proba(
-        dataset.texts,
-        y,
-        stopwords=stopwords,
-        ngram_range=(1, 2),
-        use_tfidf=True,
-        random_state=random_state,
+    tfidf_all = cached_text_baseline(
+        cache, dataset.texts, y_all, stopwords, random_state=random_state
     )
 
-    # Also compute metadata OOF predictions for F1/accuracy comparison
-    meta_f1 = float("nan")
-    meta_acc = float("nan")
-    if len(y) >= 4 and min((y == 1).sum(), (y == 0).sum()) >= 2:
-        from sklearn.pipeline import Pipeline
-        from sklearn.preprocessing import StandardScaler
+    y = y_all[eval_mask]
+    y_pred = pred_all[eval_mask]
+    y_proba = dataset.y_proba[eval_mask] if dataset.y_proba is not None else None
 
-        X_m = feat_df.to_numpy(dtype=float)
-        cv = StratifiedKFold(n_splits=_safe_cv_splits(y), shuffle=True, random_state=random_state)
-        meta_oof = np.zeros(len(y), dtype=float)
-        for tr, va in cv.split(X_m, y):
-            p = Pipeline(
-                [
-                    ("s", StandardScaler()),
-                    ("c", LogisticRegression(max_iter=1000, random_state=random_state)),
-                ]
-            )
-            p.fit(X_m[tr], y[tr])
-            meta_oof[va] = p.predict_proba(X_m[va])[:, 1]
-        meta_pred = (meta_oof >= 0.5).astype(np.int8)
-        meta_f1 = float(f1_score(y, meta_pred, zero_division=0))
-        meta_acc = float(accuracy_score(y, meta_pred))
+    def _scores(proba: np.ndarray) -> tuple[float, float, float]:
+        pred = (proba >= 0.5).astype(np.int8)
+        return (
+            _safe_auc(y, proba),
+            float(f1_score(y, pred, zero_division=0)),
+            float(accuracy_score(y, pred)),
+        )
 
     user_f1 = float(f1_score(y, y_pred, zero_division=0))
     user_acc = float(accuracy_score(y, y_pred))
-    user_auc = float(roc_auc_score(y, y_proba)) if y_proba is not None else float("nan")
-
-    bow_auc = float(roc_auc_score(y, bow_proba))
-    bow_f1 = float(f1_score(y, (bow_proba >= 0.5).astype(np.int8), zero_division=0))
-    bow_acc = float(accuracy_score(y, (bow_proba >= 0.5).astype(np.int8)))
-
-    tfidf_auc = float(roc_auc_score(y, tfidf_proba))
-    tfidf_f1 = float(f1_score(y, (tfidf_proba >= 0.5).astype(np.int8), zero_division=0))
-    tfidf_acc = float(accuracy_score(y, (tfidf_proba >= 0.5).astype(np.int8)))
+    user_auc = _safe_auc(y, y_proba)
+    meta_auc, meta_f1, meta_acc = _scores(canary.oof[eval_mask])
+    bow_auc, bow_f1, bow_acc = _scores(bow_all[eval_mask])
+    tfidf_auc, tfidf_f1, tfidf_acc = _scores(tfidf_all[eval_mask])
 
     bench_df = pd.DataFrame(
         [
@@ -394,29 +386,29 @@ def run_model_vs_baseline(
             },
             {
                 "model": "TF-IDF (1-2)-gram Linear",
-                "roc_auc": round(tfidf_auc, 4),
+                "roc_auc": _round_or_none(tfidf_auc),
                 "f1": round(tfidf_f1, 4),
                 "accuracy": round(tfidf_acc, 4),
                 "kind": "baseline",
             },
             {
                 "model": "Unigram BoW Linear",
-                "roc_auc": round(bow_auc, 4),
+                "roc_auc": _round_or_none(bow_auc),
                 "f1": round(bow_f1, 4),
                 "accuracy": round(bow_acc, 4),
                 "kind": "baseline",
             },
             {
                 "model": "Metadata-Only Canary",
-                "roc_auc": round(meta_auc, 4),
-                "f1": round(meta_f1, 4) if not np.isnan(meta_f1) else None,
-                "accuracy": round(meta_acc, 4) if not np.isnan(meta_acc) else None,
+                "roc_auc": _round_or_none(meta_auc),
+                "f1": round(meta_f1, 4),
+                "accuracy": round(meta_acc, 4),
                 "kind": "canary",
             },
         ]
     )
 
-    warnings: list[DiagnosticWarning] = []
+    warnings: list[DiagnosticWarning] = list(split_warnings)
     if not np.isnan(user_auc) and tfidf_auc >= user_auc - 0.015:
         warnings.append(
             DiagnosticWarning(
@@ -446,7 +438,9 @@ def run_model_vs_baseline(
     metrics: dict[str, object] = {
         "user_f1": round(user_f1, 4),
         "tfidf_baseline_f1": round(tfidf_f1, 4),
-        "metadata_canary_auc": round(meta_auc, 4),
+        "metadata_canary_auc": _round_or_none(meta_auc),
+        "eval_rows": int(eval_mask.sum()),
+        "eval_splits": eval_label,
     }
     if not np.isnan(user_auc):
         metrics["user_auc"] = round(user_auc, 4)
@@ -462,6 +456,11 @@ def run_model_vs_baseline(
         warnings=warnings,
         description=(
             "Compares your model's predictions against transparent CV baselines to verify whether "
-            "performance comes from genuine semantic modeling or simple keywords/metadata."
+            "performance comes from genuine semantic modeling or simple keywords/metadata. "
+            f"All models are scored on: {eval_label}."
         ),
     )
+
+
+def _round_or_none(value: float) -> float | None:
+    return None if np.isnan(value) else round(value, 4)

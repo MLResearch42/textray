@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import warnings as py_warnings
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -20,7 +22,9 @@ from textray.core.validation import ValidatedDataset
 from textray.visuals.embedding_charts import build_embedding_map_chart
 
 ProjectionMethod = Literal["umap", "tsne", "pca"]
-DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
+# TF-IDF + SVD runs anywhere with no download. Pass a sentence-transformers model name
+# (e.g. "all-MiniLM-L6-v2"), a local model path, or an encoder object for neural embeddings.
+DEFAULT_EMBEDDING_MODEL = "tfidf-svd"
 
 
 def compute_document_embeddings(
@@ -53,10 +57,14 @@ def compute_document_embeddings(
             encoded = l2_normalize(encoded, norm="l2")
         return encoded, type(model).__name__, warnings
 
+    # Accept pathlib.Path for local offline Sentence-Transformer model folders
+    if isinstance(model, Path):
+        model = str(model)
+
     if not isinstance(model, str):
         raise TypeError(
-            "model must be a sentence-transformers model name string, 'tfidf-svd', "
-            "or an object exposing .encode(texts)."
+            "model must be a sentence-transformers model name, a local directory path, "
+            "'tfidf-svd', or an object exposing .encode(texts)."
         )
 
     if model.lower() == "tfidf-svd":
@@ -65,56 +73,50 @@ def compute_document_embeddings(
             arr = l2_normalize(arr, norm="l2")
         return arr, "tfidf-svd", warnings
 
-    # Attempt SentenceTransformer encoding
+    # Sentence-Transformer model name or local path (offline-safe: prefers local_files_only)
     try:
         from sentence_transformers import SentenceTransformer
-
-        st_model = SentenceTransformer(model)
-        encoded = np.asarray(
-            st_model.encode(
-                cleaned.tolist(), show_progress_bar=False, normalize_embeddings=normalize
-            ),
-            dtype=np.float32,
-        )
-        return encoded, model, warnings
     except ImportError as exc:
-        if model != DEFAULT_EMBEDDING_MODEL:
-            raise ImportError(
-                f"Requested embedding model '{model}' requires `sentence-transformers`. "
-                "Install it with: `pip install textray[embeddings]`"
-            ) from exc
-        arr = _tfidf_svd_embeddings(cleaned, stopwords=stopwords, random_state=random_state)
-        if normalize:
-            arr = l2_normalize(arr, norm="l2")
-        warnings.append(
-            DiagnosticWarning(
-                severity="info",
-                category="Embedding Fallback",
-                message=(
-                    "`sentence-transformers` is not installed; used TF-IDF + TruncatedSVD embeddings. "
-                    "Install `pip install textray[embeddings]` to use neural Sentence-Transformer models."
-                ),
-            )
-        )
-        return arr, "tfidf-svd (fallback)", warnings
-    except Exception as exc:
-        if model != DEFAULT_EMBEDDING_MODEL:
+        raise ImportError(
+            f"Embedding model '{model}' requires `sentence-transformers`. Install it with "
+            "`pip install textray[embeddings]`, or use model='tfidf-svd' (no extra install)."
+        ) from exc
+
+    st_model = _load_sentence_transformer(SentenceTransformer, model)
+    encoded = np.asarray(
+        st_model.encode(cleaned.tolist(), show_progress_bar=False, normalize_embeddings=normalize),
+        dtype=np.float32,
+    )
+    return encoded, model, warnings
+
+
+def _load_sentence_transformer(st_cls: Any, model: str) -> Any:
+    """Load a local or cached SentenceTransformer without failing on offline Hub checks."""
+    is_local_dir = Path(model).exists()
+    if is_local_dir:
+        try:
+            return st_cls(model, local_files_only=True)
+        except TypeError:
+            return st_cls(model)
+        except Exception as exc:
             raise RuntimeError(
-                f"Failed to load Sentence-Transformer model '{model}': {exc}"
+                f"Failed to load local Sentence-Transformer model at '{model}': {exc}."
             ) from exc
-        arr = _tfidf_svd_embeddings(cleaned, stopwords=stopwords, random_state=random_state)
-        if normalize:
-            arr = l2_normalize(arr, norm="l2")
-        warnings.append(
-            DiagnosticWarning(
-                severity="info",
-                category="Embedding Fallback",
-                message=(
-                    f"Could not load '{model}' ({exc}); fell back to TF-IDF + TruncatedSVD embeddings."
-                ),
-            )
-        )
-        return arr, "tfidf-svd (fallback)", warnings
+
+    # Try local cache first if offline or fall back to standard load -> local_files_only retry
+    try:
+        return st_cls(model, local_files_only=True)
+    except Exception:
+        pass
+
+    try:
+        return st_cls(model)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to load Sentence-Transformer model '{model}': {exc}. On an offline machine, "
+            "pass the local model directory path (e.g. model='/path/to/all-MiniLM-L6-v2'), "
+            "ensure the model is in your local Hugging Face cache, or use model='tfidf-svd'."
+        ) from exc
 
 
 def _tfidf_svd_embeddings(
@@ -139,7 +141,21 @@ def _tfidf_svd_embeddings(
             dense = np.pad(dense, ((0, 0), (0, 2 - dense.shape[1])))
         return dense
     svd = TruncatedSVD(n_components=max_rank, random_state=random_state)
-    return svd.fit_transform(X).astype(np.float32)
+    with py_warnings.catch_warnings():
+        # Identical/constant documents produce 0 total variance in TruncatedSVD's ratio calc
+        py_warnings.filterwarnings("ignore", category=RuntimeWarning)
+        out = svd.fit_transform(X).astype(np.float32)
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def _safe_pca(X: np.ndarray, n_components: int, random_state: int) -> np.ndarray:
+    """Run PCA without divide-by-zero RuntimeWarnings on constant/zero-variance inputs."""
+    if X.shape[1] < n_components or np.allclose(X, X[0]):
+        return np.zeros((X.shape[0], n_components), dtype=float)
+    with py_warnings.catch_warnings():
+        py_warnings.filterwarnings("ignore", category=RuntimeWarning)
+        coords = PCA(n_components=n_components, random_state=random_state).fit_transform(X)
+    return np.nan_to_num(np.asarray(coords, dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def _project_2d(
@@ -151,9 +167,7 @@ def _project_2d(
     warnings: list[DiagnosticWarning] = []
     n_samples = X.shape[0]
     if n_samples < 4:
-        pca = PCA(n_components=2, random_state=random_state)
-        coords = pca.fit_transform(X) if X.shape[1] >= 2 else np.zeros((n_samples, 2))
-        return coords, "pca", warnings
+        return _safe_pca(X, 2, random_state), "pca", warnings
 
     if method == "umap":
         try:
@@ -186,7 +200,7 @@ def _project_2d(
         # Pre-reduce if high dimensional for speed & stability
         X_in = X
         if X.shape[1] > 50 and n_samples > 50:
-            X_in = PCA(n_components=50, random_state=random_state).fit_transform(X)
+            X_in = _safe_pca(X, 50, random_state)
         tsne_metric = "cosine" if metric == "cosine" else "euclidean"
         tsne = TSNE(
             n_components=2,
@@ -199,10 +213,42 @@ def _project_2d(
         return np.asarray(tsne.fit_transform(X_in), dtype=float), "tsne", warnings
 
     if method == "pca":
-        pca = PCA(n_components=2, random_state=random_state)
-        return np.asarray(pca.fit_transform(X), dtype=float), "pca", warnings
+        return _safe_pca(X, 2, random_state), "pca", warnings
 
     raise ValueError(f"Unsupported projection method '{method}'. Use 'umap', 'tsne', or 'pca'.")
+
+
+def embedding_sample_size(
+    n_total: int, sample_n: int = 5000, percent_rows_embed: float | None = None
+) -> int:
+    """Number of documents to embed: ``percent_rows_embed``% of rows if given, else ``sample_n``."""
+    if percent_rows_embed is not None:
+        if not (0.0 < percent_rows_embed <= 100.0):
+            raise ValueError("percent_rows_embed must be in (0, 100].")
+        return max(1, min(n_total, int(np.ceil(n_total * percent_rows_embed / 100.0))))
+    if sample_n < 1:
+        raise ValueError("sample_n must be >= 1.")
+    return min(n_total, sample_n)
+
+
+def stratified_sample_indices(y: np.ndarray, n_target: int, random_state: int = 42) -> np.ndarray:
+    """Sorted row indices of a class-stratified random sample of ``n_target`` rows."""
+    n_total = len(y)
+    if n_target >= n_total:
+        return np.arange(n_total)
+    rng = np.random.default_rng(random_state)
+    pos_idx = np.where(y == 1)[0]
+    neg_idx = np.where(y == 0)[0]
+    pos_take = int(round(n_target * len(pos_idx) / n_total))
+    neg_take = n_target - pos_take
+    return np.sort(
+        np.concatenate(
+            [
+                rng.choice(pos_idx, size=min(len(pos_idx), max(2, pos_take)), replace=False),
+                rng.choice(neg_idx, size=min(len(neg_idx), max(2, neg_take)), replace=False),
+            ]
+        )
+    )
 
 
 def run_embedding_map(
@@ -211,64 +257,100 @@ def run_embedding_map(
     model: str | Any = DEFAULT_EMBEDDING_MODEL,
     embeddings: np.ndarray | None = None,
     normalize: bool = True,
-    outlier_quantile: float = 0.05,
+    outlier_quantile: float = 0.0,
     metric: Literal["cosine", "euclidean"] = "cosine",
     sample_n: int = 5000,
     show_density: bool = False,
     stopwords: frozenset[str] = frozenset(),
     exclude_terms: Iterable[str] | None = None,
-    cached_embeddings: tuple[np.ndarray, str] | None = None,
+    cached_embeddings: tuple[np.ndarray, np.ndarray, str] | None = None,
     random_state: int = 42,
-) -> tuple[DiagnosticResult, tuple[np.ndarray, str]]:
-    """Embed documents, project to 2D, trim outliers, compute k-NN purity, and build Altair map."""
+    percent_rows_embed: float | None = None,
+) -> tuple[DiagnosticResult, tuple[np.ndarray, np.ndarray, str]]:
+    """Embed a stratified sample of documents, project to 2D, and build the Altair map.
+
+    Only the sampled rows are embedded: ``percent_rows_embed`` (0-100] if given, otherwise up
+    to ``sample_n`` rows. ``outlier_quantile`` > 0 hides the furthest points from the plot
+    (they stay in ``.extras["outliers"]``); it is 0 by default because small, distant
+    clusters are often exactly the boilerplate or leaked documents worth seeing.
+
+    Returns the result and ``(sample_indices, sample_embeddings, backend_label)`` for caching.
+    """
     if not (0.0 <= outlier_quantile < 0.5):
         raise ValueError("outlier_quantile must be in [0.0, 0.5).")
 
     warnings: list[DiagnosticWarning] = []
+    n_total = len(dataset.texts)
+    if embeddings is not None:
+        emb_arr = np.asarray(embeddings)
+        if emb_arr.ndim != 2 or emb_arr.shape[0] != n_total:
+            raise ValueError(f"embeddings must have shape ({n_total}, D), got {emb_arr.shape}.")
+
     if cached_embeddings is not None and embeddings is None:
-        X_full, backend_label = cached_embeddings
+        sel, X_sub, backend_label = cached_embeddings
     else:
-        X_full, backend_label, emb_warnings = compute_document_embeddings(
-            texts=dataset.texts,
-            model=model,
-            embeddings=embeddings,
-            stopwords=stopwords,
-            exclude_terms=exclude_terms,
-            normalize=normalize,
-            random_state=random_state,
-        )
+        n_target = embedding_sample_size(n_total, sample_n, percent_rows_embed)
+        sel = stratified_sample_indices(dataset.y, n_target, random_state)
+        try:
+            X_sub, backend_label, emb_warnings = compute_document_embeddings(
+                texts=dataset.texts.iloc[sel],
+                model=model,
+                embeddings=emb_arr[sel] if embeddings is not None else None,
+                stopwords=stopwords,
+                exclude_terms=exclude_terms,
+                normalize=normalize,
+                random_state=random_state,
+            )
+        except ValueError as exc:
+            if "empty vocabulary" not in str(exc).lower():
+                raise
+            empty_res = DiagnosticResult(
+                name="embedding_map",
+                title=f"Semantic Embedding Map ({method.upper()} • {model})",
+                chart=None,
+                data=pd.DataFrame(),
+                metrics={
+                    "projection": method,
+                    "embedding_backend": str(model),
+                    "knn_purity": 0.0,
+                    "silhouette_score": 0.0,
+                    "confused_zone_pct": 0.0,
+                    "outliers_trimmed": 0,
+                    "docs_embedded": 0,
+                    "docs_total": n_total,
+                },
+                warnings=[
+                    DiagnosticWarning(
+                        severity="warning",
+                        category="Empty Vocabulary",
+                        message=(
+                            "No usable tokens remained after stopword removal and exclude_terms masking; "
+                            "cannot build TF-IDF+SVD embeddings."
+                        ),
+                    )
+                ],
+                extras={"outliers": pd.DataFrame()},
+                description="No vocabulary terms available to compute TF-IDF+SVD embeddings.",
+            )
+            return empty_res, (sel, np.zeros((0, 2), dtype=np.float32), str(model))
         warnings.extend(emb_warnings)
 
-    n_total = len(dataset.texts)
-    if n_total > sample_n:
-        rng = np.random.default_rng(random_state)
-        pos_idx = np.where(dataset.y == 1)[0]
-        neg_idx = np.where(dataset.y == 0)[0]
-        pos_take = int(round(sample_n * len(pos_idx) / n_total))
-        neg_take = sample_n - pos_take
-        sel = np.sort(
-            np.concatenate(
-                [
-                    rng.choice(pos_idx, size=min(len(pos_idx), max(2, pos_take)), replace=False),
-                    rng.choice(neg_idx, size=min(len(neg_idx), max(2, neg_take)), replace=False),
-                ]
-            )
-        )
-    else:
-        sel = np.arange(n_total)
-
-    X_sub = X_full[sel]
     y_sub = dataset.y[sel]
 
     # Quantitative separability in high-dimensional embedding space
-    k = min(10, max(2, len(sel) - 1))
-    nn = NearestNeighbors(n_neighbors=k + 1, metric=metric)
-    nn.fit(X_sub)
-    _, indices = nn.kneighbors(X_sub)
-    neighbor_labels = y_sub[indices[:, 1:]]  # exclude self
-    same_class_frac = (neighbor_labels == y_sub[:, None]).mean(axis=1)
-    knn_purity = float(same_class_frac.mean())
-    confused_zone_pct = float((same_class_frac < 0.6).mean() * 100.0)
+    if len(sel) >= 2:
+        k = min(10, max(1, len(sel) - 1))
+        nn = NearestNeighbors(n_neighbors=k + 1, metric=metric)
+        nn.fit(X_sub)
+        _, indices = nn.kneighbors(X_sub)
+        neighbor_labels = y_sub[indices[:, 1:]]  # exclude self
+        same_class_frac = (neighbor_labels == y_sub[:, None]).mean(axis=1)
+        knn_purity = float(same_class_frac.mean())
+        confused_zone_pct = float((same_class_frac < 0.6).mean() * 100.0)
+    else:
+        same_class_frac = np.ones(len(sel), dtype=float)
+        knn_purity = 1.0
+        confused_zone_pct = 0.0
 
     try:
         sil_score = (
@@ -370,12 +452,15 @@ def run_embedding_map(
             "silhouette_score": round(sil_score, 4),
             "confused_zone_pct": round(confused_zone_pct, 2),
             "outliers_trimmed": len(outliers_df),
+            "docs_embedded": len(sel),
+            "docs_total": n_total,
         },
         warnings=warnings,
         extras={"outliers": outliers_df},
         description=(
             f"Interactive 2D {used_method.upper()} projection of {len(plot_df):,} documents "
-            f"(trimmed {len(outliers_df):,} extreme outliers). Click the class legend to isolate classes."
+            f"(a stratified sample of {len(sel):,} of {n_total:,}; "
+            f"{len(outliers_df):,} outliers hidden). Click the class legend to isolate classes."
         ),
     )
-    return result, (X_full, backend_label)
+    return result, (sel, X_sub, backend_label)

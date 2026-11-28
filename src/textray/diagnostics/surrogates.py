@@ -2,21 +2,34 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from typing import Literal
 
 import numpy as np
 import pandas as pd
+import sklearn
 from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
-from sklearn.model_selection import StratifiedKFold
 from sklearn.tree import DecisionTreeClassifier
 
+from textray.core.cv import can_cross_validate, oof_predict
 from textray.core.result import DiagnosticResult, DiagnosticWarning, Severity
-from textray.core.text_utils import ARTIFACT_PATTERNS, mask_terms_series, truncate_snippet
+from textray.core.text_utils import (
+    ARTIFACT_PATTERNS,
+    VECTORIZER_TOKEN_PATTERN,
+    mask_terms_series,
+    truncate_snippet,
+)
 from textray.core.validation import ValidatedDataset
 from textray.visuals.tree_chart import build_decision_tree_chart, build_linear_drivers_chart
+
+_SKLEARN_VERSION = re.match(r"(\d+)\.(\d+)", sklearn.__version__)
+_SKLEARN_HAS_L1_RATIO_API = _SKLEARN_VERSION is not None and (
+    int(_SKLEARN_VERSION[1]),
+    int(_SKLEARN_VERSION[2]),
+) >= (1, 8)
 
 
 def _build_vectorizer(
@@ -28,7 +41,7 @@ def _build_vectorizer(
 ) -> TfidfVectorizer | CountVectorizer:
     stop_list = sorted(stopwords) if stopwords else None
     min_df = 2 if n_docs >= 15 else 1
-    token_pattern = r"(?u)\b[a-zA-Z0-9][a-zA-Z0-9'_]+\b"
+    token_pattern = VECTORIZER_TOKEN_PATTERN
     if representation == "count":
         return CountVectorizer(
             ngram_range=ngram_range,
@@ -48,6 +61,25 @@ def _build_vectorizer(
     raise ValueError("representation must be 'tfidf' or 'count'.")
 
 
+def _make_logreg(penalty: Literal["l1", "l2"], C: float, random_state: int) -> LogisticRegression:
+    """L1 or L2 logistic regression on any supported scikit-learn version.
+
+    scikit-learn 1.8 deprecated ``penalty=`` in favour of ``l1_ratio`` (1.0 = L1, 0.0 = L2),
+    but versions before 1.8 ignore ``l1_ratio`` unless ``penalty="elasticnet"``. Passing only
+    ``l1_ratio`` there would silently fit L2, so pick the argument by version.
+    """
+    solver = "liblinear" if penalty == "l1" else "lbfgs"
+    common: dict[str, object] = {
+        "C": C,
+        "solver": solver,
+        "max_iter": 1000,
+        "random_state": random_state,
+    }
+    if _SKLEARN_HAS_L1_RATIO_API:
+        return LogisticRegression(l1_ratio=1.0 if penalty == "l1" else 0.0, **common)
+    return LogisticRegression(penalty=penalty, **common)
+
+
 def run_decision_tree(
     dataset: ValidatedDataset,
     max_depth: int = 3,
@@ -65,7 +97,33 @@ def run_decision_tree(
     eff_min_leaf = max(1, min(min_samples_leaf, max(1, n_docs // 20)))
 
     vec = _build_vectorizer(representation, ngram_range, stopwords, n_docs)
-    X = vec.fit_transform(cleaned)
+    try:
+        X = vec.fit_transform(cleaned)
+    except ValueError:
+        return DiagnosticResult(
+            name="decision_tree",
+            title=f"Shallow Decision Tree Surrogate (depth ≤ {max_depth})",
+            chart=None,
+            data=pd.DataFrame(),
+            metrics={
+                "root_split_term": "(none)",
+                "tree_cv_auc": 0.5,
+                "n_leaves": 0,
+                "representation": representation,
+            },
+            warnings=[
+                DiagnosticWarning(
+                    severity="warning",
+                    category="Empty Vocabulary",
+                    message=(
+                        "No usable tokens remained after stopword removal and exclude_terms masking; "
+                        "cannot fit decision tree surrogate."
+                    ),
+                )
+            ],
+            extras={"nodes": pd.DataFrame(), "edges": pd.DataFrame()},
+            description="No vocabulary terms available to build a decision tree.",
+        )
     feature_names = vec.get_feature_names_out()
 
     clf = DecisionTreeClassifier(
@@ -78,28 +136,22 @@ def run_decision_tree(
 
     # Leak-free CV ROC-AUC for the shallow tree
     tree_cv_auc = 0.5
-    min_cls = int(min((y == 1).sum(), (y == 0).sum()))
-    if n_docs >= 6 and min_cls >= 2:
-        n_splits = max(2, min(5, min_cls))
-        cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
-        oof = np.zeros(n_docs, dtype=float)
+    if can_cross_validate(y):
         arr = cleaned.to_numpy()
-        for tr, va in cv.split(arr, y):
+
+        def _tree_fold(tr: np.ndarray, va: np.ndarray) -> np.ndarray:
             v_f = _build_vectorizer(representation, ngram_range, stopwords, len(tr))
-            try:
-                X_tr = v_f.fit_transform(arr[tr])
-                X_va = v_f.transform(arr[va])
-                m = DecisionTreeClassifier(
-                    max_depth=max_depth,
-                    min_samples_leaf=max(1, min(eff_min_leaf, len(tr) // 15)),
-                    class_weight="balanced",
-                    random_state=random_state,
-                )
-                m.fit(X_tr, y[tr])
-                oof[va] = m.predict_proba(X_va)[:, 1]
-            except ValueError:
-                oof[va] = 0.5
-        tree_cv_auc = float(roc_auc_score(y, oof))
+            X_tr = v_f.fit_transform(arr[tr])
+            m = DecisionTreeClassifier(
+                max_depth=max_depth,
+                min_samples_leaf=max(1, min(eff_min_leaf, len(tr) // 15)),
+                class_weight="balanced",
+                random_state=random_state,
+            )
+            m.fit(X_tr, y[tr])
+            return m.predict_proba(v_f.transform(arr[va]))[:, 1]
+
+        tree_cv_auc = float(roc_auc_score(y, oof_predict(y, _tree_fold, random_state)))
 
     # Traverse sklearn tree to compute clean layout coordinates, node metadata, and human rules
     tree = clf.tree_
@@ -325,45 +377,52 @@ def run_linear_drivers(
     y = dataset.y
     n_docs = len(cleaned)
     vec = _build_vectorizer("tfidf", ngram_range, stopwords, n_docs)
-    X = vec.fit_transform(cleaned)
+    try:
+        X = vec.fit_transform(cleaned)
+    except ValueError:
+        return DiagnosticResult(
+            name="linear_drivers",
+            title=f"Regularized Linear Feature Drivers ({penalty.upper()} Logistic Regression)",
+            chart=None,
+            data=pd.DataFrame(),
+            metrics={
+                "linear_cv_auc": 0.5,
+                "penalty": penalty,
+                "nonzero_features": 0,
+                f"top_{dataset.pos_name}_driver": "n/a",
+                f"top_{dataset.neg_name}_driver": "n/a",
+            },
+            warnings=[
+                DiagnosticWarning(
+                    severity="warning",
+                    category="Empty Vocabulary",
+                    message=(
+                        "No usable tokens remained after stopword removal and exclude_terms masking; "
+                        "cannot fit linear surrogate."
+                    ),
+                )
+            ],
+            description="No vocabulary terms available to fit linear feature drivers.",
+        )
     vocab = vec.get_feature_names_out()
 
-    solver = "liblinear" if penalty == "l1" else "lbfgs"
-    clf = LogisticRegression(
-        l1_ratio=1.0 if penalty == "l1" else 0.0,
-        C=C,
-        solver=solver,
-        max_iter=1000,
-        random_state=random_state,
-    )
+    clf = _make_logreg(penalty, C, random_state)
     clf.fit(X, y)
     weights = clf.coef_[0]
 
     # Leak-free CV ROC-AUC
     cv_auc = 0.5
-    min_cls = int(min((y == 1).sum(), (y == 0).sum()))
-    if n_docs >= 6 and min_cls >= 2:
-        n_splits = max(2, min(5, min_cls))
-        cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
-        oof = np.zeros(n_docs, dtype=float)
+    if can_cross_validate(y):
         arr = cleaned.to_numpy()
-        for tr, va in cv.split(arr, y):
+
+        def _linear_fold(tr: np.ndarray, va: np.ndarray) -> np.ndarray:
             v_f = _build_vectorizer("tfidf", ngram_range, stopwords, len(tr))
-            try:
-                X_tr = v_f.fit_transform(arr[tr])
-                X_va = v_f.transform(arr[va])
-                m = LogisticRegression(
-                    l1_ratio=1.0 if penalty == "l1" else 0.0,
-                    C=C,
-                    solver=solver,
-                    max_iter=1000,
-                    random_state=random_state,
-                )
-                m.fit(X_tr, y[tr])
-                oof[va] = m.predict_proba(X_va)[:, 1]
-            except ValueError:
-                oof[va] = 0.5
-        cv_auc = float(roc_auc_score(y, oof))
+            X_tr = v_f.fit_transform(arr[tr])
+            m = _make_logreg(penalty, C, random_state)
+            m.fit(X_tr, y[tr])
+            return m.predict_proba(v_f.transform(arr[va]))[:, 1]
+
+        cv_auc = float(roc_auc_score(y, oof_predict(y, _linear_fold, random_state)))
 
     pos_mask = y == 1
     neg_mask = y == 0

@@ -4,9 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>{{ title }} — textray Diagnostic Report</title>
-  <script src="https://cdn.jsdelivr.net/npm/vega@5"></script>
-  <script src="https://cdn.jsdelivr.net/npm/vega-lite@5"></script>
-  <script src="https://cdn.jsdelivr.net/npm/vega-embed@6"></script>
+  {{ vega_js | safe }}
   <style>
     :root {
       --bg: #F8FAFC;
@@ -93,6 +91,12 @@
     }
     .tr-table tr:hover td { background: #F8FAFC; }
     footer { text-align: center; font-size: 12px; color: var(--muted); margin-top: 36px; }
+    .error-card { border-color: var(--warn-bd); }
+    .error-card pre {
+      white-space: pre-wrap; font-size: 12px; background: var(--warn-bg); color: var(--warn-fg);
+      padding: 10px 12px; border-radius: 6px; margin: 8px 0 0 0;
+    }
+    {{ print_css | safe }}
   </style>
 </head>
 <body>
@@ -106,6 +110,10 @@
         <span>Generated: {{ generated_at }}</span>
       </div>
     </header>
+
+    {% if not charts_offline %}
+      <div class="alert alert-warning no-print">{{ offline_help }}</div>
+    {% endif %}
 
     <section class="card" id="red-flags">
       <h2>Executive Red Flags &amp; Diagnostic Alerts</h2>
@@ -127,14 +135,14 @@
       {% endif %}
     </section>
 
-    <nav class="nav-bar">
+    <nav class="nav-bar no-print">
       {% for sec in sections %}
         <a href="#{{ sec.id }}">{{ sec.title }}</a>
       {% endfor %}
     </nav>
 
     {% for sec in sections %}
-    <section class="card" id="{{ sec.id }}">
+    <section class="card{% if sec.error %} error-card{% endif %}" id="{{ sec.id }}">
       <h2>{{ sec.title }}</h2>
       {% if sec.description %}
         <p class="desc">{{ sec.description }}</p>
@@ -145,6 +153,12 @@
           <strong>[{{ w.severity | upper }}] {{ w.category }}:</strong> {{ w.message }}
         </div>
       {% endfor %}
+      {% if sec.error %}
+        <details class="table-box">
+          <summary>Technical details</summary>
+          <pre>{{ sec.error_detail }}</pre>
+        </details>
+      {% endif %}
 
       {% if sec.metrics %}
         <div class="metrics-grid">
@@ -174,9 +188,10 @@
   </div>
 
   <script>
+    {{ print_js | safe }}
     {% for sec in sections %}
-      {% if sec.chart_id and sec.chart_spec %}
-        vegaEmbed("#{{ sec.chart_id }}", {{ sec.chart_spec | safe }}, {actions: true});
+      {% if sec.embed_js %}
+        {{ sec.embed_js | safe }}
       {% endif %}
     {% endfor %}
   </script>

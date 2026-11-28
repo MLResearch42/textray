@@ -11,119 +11,179 @@ from textray.core.text_utils import truncate_snippet
 from textray.core.validation import ValidatedDataset
 from textray.visuals.artifact_charts import build_duplicates_chart
 
+_PAIR_COLUMNS = [
+    "doc_idx_a",
+    "doc_idx_b",
+    "similarity",
+    "match_type",
+    "class_a",
+    "class_b",
+    "label_conflict",
+    "split_a",
+    "split_b",
+    "split_leak",
+    "snippet_a",
+    "snippet_b",
+]
+
 
 def run_duplicates(
     dataset: ValidatedDataset,
     near_threshold: float = 0.95,
     max_pairs: int = 2000,
-    chunk_size: int = 1000,
+    chunk_size: int = 500,
+    flag_conflicts: bool = True,
 ) -> DiagnosticResult:
-    """Detect exact duplicates, near-duplicates, cross-class label conflicts, and split leakage."""
+    """Detect exact duplicates, near-duplicates, cross-class label conflicts, and split leakage.
+
+    All counts and warnings cover every pair found. ``max_pairs`` only limits how many pairs
+    are listed in ``.data``; contradictory pairs are listed first, then cross-split pairs,
+    then the most similar.
+
+    With ``flag_conflicts=True`` (default), contradictory pairs (same or near-same text,
+    opposite labels) raise a critical warning and every document involved is listed in
+    ``extras["conflicting_docs"]``. With ``False`` they are still counted in the metrics.
+    """
     if not (0.5 <= near_threshold <= 1.0):
         raise ValueError("near_threshold must be between 0.5 and 1.0.")
+    if max_pairs < 0:
+        raise ValueError("max_pairs must be >= 0.")
 
     texts = dataset.texts
-    y = dataset.y
+    y = np.asarray(dataset.y)
     cls_labels = dataset.class_labels
     splits = dataset.splits
+    split_arr = splits.to_numpy() if splits is not None else None
     n_docs = len(texts)
 
-    # 1. Exact normalized duplicates
+    # 1. Exact normalized duplicates: counted analytically per group, so nothing is capped.
     norm_texts = texts.str.lower().str.split().str.join(" ")
-    groups: dict[str, list[int]] = {}
-    for idx, nt in enumerate(norm_texts):
-        if not nt:
+    group_codes, _ = pd.factorize(norm_texts.where(norm_texts != "", None), use_na_sentinel=True)
+    has_text = group_codes >= 0
+    groups = pd.Series(np.arange(n_docs))[has_text].groupby(group_codes[has_text]).agg(list)
+
+    n_exact_pairs = 0
+    n_conflicts = 0
+    n_split_leaks = 0
+    conflict_partner_counts = np.zeros(n_docs, dtype=np.int64)
+    exact_doc_mask = np.zeros(n_docs, dtype=bool)
+    # Candidate rows for the display table, bucketed by priority, each bucket capped.
+    buckets: dict[str, list[tuple[int, int, float, str]]] = {
+        "conflict": [],
+        "leak": [],
+        "other": [],
+    }
+
+    def _add(bucket: str, i: int, j: int, sim: float, kind: str) -> None:
+        if len(buckets[bucket]) < max_pairs:
+            buckets[bucket].append((min(i, j), max(i, j), sim, kind))
+
+    for idxs_list in groups:
+        if len(idxs_list) < 2:
             continue
-        groups.setdefault(nt, []).append(idx)
+        idxs = np.asarray(idxs_list)
+        exact_doc_mask[idxs] = True
+        g = len(idxs)
+        pos_members = idxs[y[idxs] == 1]
+        neg_members = idxs[y[idxs] == 0]
+        n_exact_pairs += g * (g - 1) // 2
+        n_conflicts += len(pos_members) * len(neg_members)
+        conflict_partner_counts[pos_members] += len(neg_members)
+        conflict_partner_counts[neg_members] += len(pos_members)
+        if split_arr is not None:
+            _, split_counts = np.unique(split_arr[idxs], return_counts=True)
+            n_split_leaks += g * (g - 1) // 2 - int((split_counts * (split_counts - 1) // 2).sum())
 
-    seen_pairs: set[tuple[int, int]] = set()
-    pair_rows: list[dict[str, object]] = []
-    exact_doc_indices: set[int] = set()
+        for a in pos_members:
+            if len(buckets["conflict"]) >= max_pairs:
+                break
+            for b in neg_members:
+                _add("conflict", int(a), int(b), 1.0, "exact")
+        for members in (pos_members, neg_members):
+            if len(buckets["leak"]) >= max_pairs and len(buckets["other"]) >= max_pairs:
+                break
+            for ai in range(len(members)):
+                for bi in range(ai + 1, len(members)):
+                    i, j = int(members[ai]), int(members[bi])
+                    leak = split_arr is not None and split_arr[i] != split_arr[j]
+                    _add("leak" if leak else "other", i, j, 1.0, "exact")
 
-    for idxs in groups.values():
-        if len(idxs) < 2:
-            continue
-        exact_doc_indices.update(idxs)
-        for pos_i in range(len(idxs)):
-            for pos_j in range(pos_i + 1, len(idxs)):
-                if len(pair_rows) >= max_pairs:
-                    break
-                i, j = idxs[pos_i], idxs[pos_j]
-                seen_pairs.add((i, j))
-                pair_rows.append(_make_pair_row(i, j, 1.0, "exact", texts, y, cls_labels, splits))
-
-    # 2. Near-duplicates via L2-normalized sparse TF-IDF chunked cosine multiplication
-    near_doc_indices: set[int] = set()
+    # 2. Near-duplicates: sparse TF-IDF cosine in row chunks, filtered with numpy.
+    near_i: list[np.ndarray] = []
+    near_j: list[np.ndarray] = []
+    near_s: list[np.ndarray] = []
     if n_docs >= 2 and near_threshold < 1.0:
-        vec = TfidfVectorizer(
-            ngram_range=(1, 2),
-            min_df=1,
-            max_features=20000,
-            sublinear_tf=True,
-        )
+        vec = TfidfVectorizer(ngram_range=(1, 2), min_df=1, max_features=20000, sublinear_tf=True)
         try:
             X = vec.fit_transform(norm_texts)
+        except ValueError:
+            X = None
+        if X is not None:
+            XT = X.T.tocsr()
             for start in range(0, n_docs, chunk_size):
                 end = min(n_docs, start + chunk_size)
-                sim_block = (X[start:end] @ X.T).tocoo()
-                for local_i, j, val in zip(
-                    sim_block.row, sim_block.col, sim_block.data, strict=False
-                ):
-                    i = start + int(local_i)
-                    j = int(j)
-                    if j <= i or val < near_threshold:
-                        continue
-                    if (i, j) in seen_pairs:
-                        continue
-                    near_doc_indices.add(i)
-                    near_doc_indices.add(j)
-                    seen_pairs.add((i, j))
-                    if len(pair_rows) < max_pairs:
-                        pair_rows.append(
-                            _make_pair_row(
-                                i,
-                                j,
-                                float(val),
-                                "near_duplicate",
-                                texts,
-                                y,
-                                cls_labels,
-                                splits,
-                            )
-                        )
-        except ValueError:
-            pass
+                block = (X[start:end] @ XT).tocoo()
+                rows = block.row.astype(np.int64) + start
+                cols = block.col.astype(np.int64)
+                keep = (block.data >= near_threshold) & (cols > rows)
+                rows, cols, vals = rows[keep], cols[keep], block.data[keep]
+                # Pairs inside one exact-duplicate group are already counted as exact.
+                same_group = (group_codes[rows] >= 0) & (group_codes[rows] == group_codes[cols])
+                near_i.append(rows[~same_group])
+                near_j.append(cols[~same_group])
+                near_s.append(vals[~same_group])
 
-    pairs_df = pd.DataFrame(
-        pair_rows,
-        columns=[
-            "doc_idx_a",
-            "doc_idx_b",
-            "similarity",
-            "match_type",
-            "class_a",
-            "class_b",
-            "label_conflict",
-            "split_a",
-            "split_b",
-            "split_leak",
-            "snippet_a",
-            "snippet_b",
-        ],
+    ni = np.concatenate(near_i) if near_i else np.array([], dtype=np.int64)
+    nj = np.concatenate(near_j) if near_j else np.array([], dtype=np.int64)
+    ns = np.concatenate(near_s) if near_s else np.array([], dtype=float)
+    near_conflict = y[ni] != y[nj]
+    near_leak = (
+        split_arr[ni] != split_arr[nj] if split_arr is not None else np.zeros(len(ni), dtype=bool)
     )
+    n_near_pairs = len(ni)
+    n_conflicts += int(near_conflict.sum())
+    n_split_leaks += int(near_leak.sum())
+    np.add.at(conflict_partner_counts, ni[near_conflict], 1)
+    np.add.at(conflict_partner_counts, nj[near_conflict], 1)
+    near_doc_mask = np.zeros(n_docs, dtype=bool)
+    near_doc_mask[ni] = True
+    near_doc_mask[nj] = True
+
+    if n_near_pairs:
+        # Highest-priority near pairs first: conflict, then split leak, then similarity.
+        order = np.lexsort((-ns, ~near_leak, ~near_conflict))[: 3 * max_pairs]
+        for k in order:
+            bucket = "conflict" if near_conflict[k] else ("leak" if near_leak[k] else "other")
+            _add(bucket, int(ni[k]), int(nj[k]), float(ns[k]), "near_duplicate")
+
+    candidates = buckets["conflict"] + buckets["leak"] + buckets["other"]
+    pair_rows = [
+        _make_pair_row(i, j, sim, kind, texts, y, cls_labels, splits)
+        for i, j, sim, kind in candidates
+    ]
+    pairs_df = pd.DataFrame(pair_rows, columns=_PAIR_COLUMNS)
     if not pairs_df.empty:
-        pairs_df = pairs_df.sort_values(
-            ["label_conflict", "split_leak", "similarity"], ascending=[False, False, False]
-        ).reset_index(drop=True)
+        pairs_df = (
+            pairs_df.sort_values(
+                ["label_conflict", "split_leak", "similarity"], ascending=[False, False, False]
+            )
+            .head(max_pairs)
+            .reset_index(drop=True)
+        )
 
-    n_exact_pairs = int((pairs_df["match_type"] == "exact").sum()) if not pairs_df.empty else 0
-    n_near_pairs = (
-        int((pairs_df["match_type"] == "near_duplicate").sum()) if not pairs_df.empty else 0
-    )
-    n_conflicts = int(pairs_df["label_conflict"].sum()) if not pairs_df.empty else 0
-    n_split_leaks = int(pairs_df["split_leak"].sum()) if not pairs_df.empty else 0
-    affected_docs = len(exact_doc_indices | near_doc_indices)
+    affected_docs = int((exact_doc_mask | near_doc_mask).sum())
     dup_doc_pct = affected_docs / max(n_docs, 1) * 100.0
+
+    conflict_idx = np.flatnonzero(conflict_partner_counts)
+    conflicting_docs = pd.DataFrame(
+        {
+            "doc_index": conflict_idx,
+            "class_label": cls_labels.iloc[conflict_idx].to_numpy(),
+            "n_conflicting_partners": conflict_partner_counts[conflict_idx],
+            "snippet": [truncate_snippet(str(texts.iloc[i]), 150) for i in conflict_idx],
+        }
+    ).sort_values(["n_conflicting_partners", "doc_index"], ascending=[False, True])
+    conflicting_docs = conflicting_docs.reset_index(drop=True)
 
     summary_rows = [
         {"category": "Exact Duplicate Pairs", "count": n_exact_pairs},
@@ -135,16 +195,20 @@ def run_duplicates(
     summary_df = pd.DataFrame(summary_rows)
 
     warnings: list[DiagnosticWarning] = []
-    if n_conflicts > 0:
+    if flag_conflicts and n_conflicts > 0:
         warnings.append(
             DiagnosticWarning(
                 severity="critical",
                 category="Contradictory Duplicate Labels",
                 message=(
-                    f"Found {n_conflicts:,} exact/near-duplicate pairs with OPPOSITE class labels. "
-                    "These create irreducible label noise and confuse training."
+                    f"Found {n_conflicts:,} exact/near-duplicate pairs with OPPOSITE class labels, "
+                    f"involving {len(conflicting_docs):,} documents. These create irreducible label "
+                    "noise; review them in .extras['conflicting_docs']."
                 ),
-                evidence={"n_label_conflicts": n_conflicts},
+                evidence={
+                    "n_label_conflicts": n_conflicts,
+                    "n_conflicting_docs": len(conflicting_docs),
+                },
             )
         )
     if n_split_leaks > 0:
@@ -172,8 +236,17 @@ def run_duplicates(
             )
         )
 
+    total_pairs = n_exact_pairs + n_near_pairs
     chart = build_duplicates_chart(summary_df=summary_df)
+    extras: dict[str, pd.DataFrame] = {"summary": summary_df}
+    if flag_conflicts:
+        extras["conflicting_docs"] = conflicting_docs
 
+    shown_note = (
+        f" Listing the top {len(pairs_df):,} of {total_pairs:,} pairs (raise max_pairs to see more)."
+        if total_pairs > len(pairs_df)
+        else ""
+    )
     return DiagnosticResult(
         name="duplicates",
         title="Duplicate, Near-Duplicate & Leakage Audit",
@@ -183,14 +256,15 @@ def run_duplicates(
             "exact_pairs": n_exact_pairs,
             "near_duplicate_pairs": n_near_pairs,
             "label_conflicts": n_conflicts,
+            "conflicting_docs": len(conflicting_docs),
             "split_leak_pairs": n_split_leaks,
             "affected_doc_pct": round(dup_doc_pct, 2),
         },
         warnings=warnings,
-        extras={"summary": summary_df},
+        extras=extras,
         description=(
             f"Detects exact duplicates and TF-IDF cosine near-duplicates (≥{near_threshold:.2f}), "
-            "flagging opposite-label conflicts and cross-split leakage."
+            "flagging opposite-label conflicts and cross-split leakage." + shown_note
         ),
     )
 

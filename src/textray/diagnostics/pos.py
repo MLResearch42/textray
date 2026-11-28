@@ -127,10 +127,22 @@ _PRONS = {
 }
 
 
-def _tag_with_spacy(texts: list[str], spacy_model: str = "en_core_web_sm") -> list[list[str]]:
-    import spacy
+_POS_INSTALL_HINT = "Install the optional POS backends with `pip install textray[pos]`."
 
-    nlp = spacy.load(spacy_model, disable=["ner", "parser", "lemmatizer"])
+
+def _tag_with_spacy(texts: list[str], spacy_model: str = "en_core_web_sm") -> list[list[str]]:
+    try:
+        import spacy
+    except ImportError as exc:
+        raise ImportError(f"backend='spacy' needs spaCy. {_POS_INSTALL_HINT}") from exc
+
+    try:
+        nlp = spacy.load(spacy_model, disable=["ner", "parser", "lemmatizer"])
+    except OSError as exc:
+        raise OSError(
+            f"spaCy model '{spacy_model}' is not installed. It is not on PyPI: run "
+            f"`python -m spacy download {spacy_model}`, or install its wheel file offline."
+        ) from exc
     result: list[list[str]] = []
     for doc in nlp.pipe(texts, batch_size=64):
         result.append([_SPACY_TO_UPOS.get(tok.pos_, "OTHER") for tok in doc if not tok.is_space])
@@ -138,7 +150,10 @@ def _tag_with_spacy(texts: list[str], spacy_model: str = "en_core_web_sm") -> li
 
 
 def _tag_with_nltk(texts: list[str], auto_download: bool = True) -> list[list[str]]:
-    import nltk
+    try:
+        import nltk
+    except ImportError as exc:
+        raise ImportError(f"backend='nltk' needs NLTK. {_POS_INSTALL_HINT}") from exc
 
     tagger_resources = [
         ("taggers/averaged_perceptron_tagger_eng", "averaged_perceptron_tagger_eng"),
@@ -155,8 +170,8 @@ def _tag_with_nltk(texts: list[str], auto_download: bool = True) -> list[list[st
 
     if not found and auto_download:
         try:
-            nltk.download("averaged_perceptron_tagger_eng", quiet=True)
-            found = True
+            # nltk.download returns False (rather than raising) when the download fails.
+            found = bool(nltk.download("averaged_perceptron_tagger_eng", quiet=True))
         except Exception:
             found = False
 
@@ -260,9 +275,10 @@ def run_pos_distribution(
                         severity="info",
                         category="POS Fallback Active",
                         message=(
-                            "Neither spaCy model 'en_core_web_sm' nor NLTK averaged_perceptron_tagger "
-                            "was available offline; used lightweight heuristic POS tagger. Run "
-                            "`python -m spacy download en_core_web_sm` or download NLTK tagger for full accuracy."
+                            f"Neither spaCy model '{spacy_model}' nor the NLTK perceptron tagger "
+                            "was available, so a lightweight built-in tagger was used. For full "
+                            "accuracy, `pip install textray[pos]` and then run "
+                            f"`python -m spacy download {spacy_model}`."
                         ),
                     )
                 )
