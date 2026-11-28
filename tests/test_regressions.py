@@ -577,3 +577,58 @@ def test_context_row_selection(
 def test_context_rejects_non_positive_n(ray: tr.TextRay) -> None:
     with pytest.raises(ValueError, match="at least 1"):
         ray.context("august", n=0)
+
+
+# ---------------------------------------------------------------------------
+# Decision tree cards: no overlap on bigger trees, no cut-off counts or terms
+# ---------------------------------------------------------------------------
+
+
+def _tree_cards(spec: dict) -> tuple[pd.DataFrame, float, float, float]:
+    """Node-card rows plus (x_min, x_max, width) from a decision-tree chart spec."""
+    for layer in spec["layer"]:
+        if layer["encoding"].get("x2", {}).get("field") == "card_x1":
+            rows = pd.DataFrame(spec["datasets"][layer["data"]["name"]])
+            x_min, x_max = layer["encoding"]["x"]["scale"]["domain"]
+            return rows, float(x_min), float(x_max), float(spec["width"])
+    raise AssertionError("node card layer not found")
+
+
+@pytest.mark.parametrize(("max_depth", "representation"), [(3, "count"), (4, "tfidf")])
+def test_tree_cards_never_overlap(max_depth: int, representation: str) -> None:
+    df = tr.make_leaky_dataset(n_samples=1500, random_state=3)
+    ray = tr.analyze(df, "text", "label", positive_label="urgent")
+    res = ray.decision_tree(max_depth=max_depth, representation=representation, min_samples_leaf=1)
+    assert res.metrics["n_leaves"] >= 8  # big enough to have crowded the old layout
+    cards, x_min, x_max, width = _tree_cards(res.chart_spec())
+    to_px = width / (x_max - x_min)
+    for _, row in cards.sort_values("card_x0").groupby("card_y0"):
+        left = (row["card_x0"].to_numpy() - x_min) * to_px
+        right = (row["card_x1"].to_numpy() - x_min) * to_px
+        assert (left[1:] >= right[:-1] + 10).all()  # at least a 10px gap
+        assert left.min() >= 0 and right.max() <= width
+
+
+def test_tree_cards_show_full_counts_and_terms() -> None:
+    df = tr.make_leaky_dataset(n_samples=1500, random_state=3)
+    res = tr.analyze(df, "text", "label", positive_label="urgent").decision_tree()
+    cards, *_ = _tree_cards(res.chart_spec())
+    root = cards.loc[cards["depth"] == 0].iloc[0]
+    assert root["card_line2"] == "n=1,500 (50% urgent)"
+    splits = cards[~cards["is_leaf"]]
+    assert all(
+        line == f"'{t}'" for line, t in zip(splits["card_line1"], splits["split_term"], strict=True)
+    )
+    assert not cards["card_line1"].str.endswith("…").any()
+    assert not cards["card_line2"].str.endswith("…").any()
+
+
+def test_tree_cards_with_long_class_name() -> None:
+    df = tr.make_leaky_dataset(n_samples=600, random_state=3)
+    long_name = "needs_immediate_escalation"
+    df["label"] = df["label"].map({"urgent": long_name, "routine": "routine"})
+    res = tr.analyze(df, "text", "label", positive_label=long_name).decision_tree()
+    spec = res.chart_spec()
+    cards, *_ = _tree_cards(spec)
+    assert cards["card_line2"].str.fullmatch(r"n=[\d,]+ \(\d+%\)").all()
+    assert f"Card % = share of '{long_name}'" in json.dumps(spec["title"])
