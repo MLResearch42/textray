@@ -420,6 +420,7 @@ def run_dispersion(
     }
 
     rows: list[dict[str, object]] = []
+    labels = dataset.index_labels(np.arange(len(dataset.texts)))
     for doc_idx, (text, cls_name) in enumerate(
         zip(dataset.texts, dataset.class_labels, strict=False)
     ):
@@ -432,7 +433,7 @@ def run_dispersion(
                             "term": term,
                             "position": doc_idx,
                             "class_label": cls_name,
-                            "doc_index": doc_idx,
+                            "doc_index": labels[doc_idx],
                             "snippet": truncate_snippet(text, 120),
                         }
                     )
@@ -444,7 +445,7 @@ def run_dispersion(
                             "term": term,
                             "position": rel_pos,
                             "class_label": cls_name,
-                            "doc_index": doc_idx,
+                            "doc_index": labels[doc_idx],
                             "snippet": truncate_snippet(text, 120),
                         }
                     )
@@ -636,10 +637,17 @@ def run_context(
     n: int = 10,
     window: int = 70,
 ) -> DiagnosticResult:
-    """Key-Word-In-Context (KWIC) concordance table balanced across Positive and Negative classes."""
+    """Key-Word-In-Context (KWIC) concordance table balanced across Positive and Negative classes.
+
+    Returns ``n`` rows (fewer only if fewer documents match), each a different document:
+    half from each class, the odd row going to the positive class, and any shortfall in one
+    class filled from the other.
+    """
     cleaned_term = str(term).strip()
     if not cleaned_term:
         raise ValueError("term must be a non-empty string.")
+    if n < 1:
+        raise ValueError("n must be at least 1.")
 
     pat = re.compile(r"(?<!\w)(" + re.escape(cleaned_term) + r")(?!\w)", re.IGNORECASE)
     pos_matches: list[dict[str, object]] = []
@@ -661,7 +669,7 @@ def run_context(
         if end < len(text):
             right = right + "…"
         row = {
-            "doc_index": doc_idx,
+            "doc_index": doc_idx,  # position; mapped to the caller's index label below
             "class_label": cls_name,
             "left_context": left,
             "match": match_txt,
@@ -677,11 +685,13 @@ def run_context(
     n_pos_docs = max(int((dataset.y == 1).sum()), 1)
     n_neg_docs = max(int((dataset.y == 0).sum()), 1)
 
-    half = max(1, n // 2)
-    selected = pos_matches[:half] + neg_matches[: max(1, n - len(pos_matches[:half]))]
-    if len(selected) < n:
-        remaining = pos_matches[half:] + neg_matches[half:]
-        selected.extend(remaining[: n - len(selected)])
+    # Balanced split; whichever class runs short hands its share to the other.
+    n_pos_take = min(total_pos, (n + 1) // 2)
+    n_neg_take = min(total_neg, n - n_pos_take)
+    n_pos_take = min(total_pos, n - n_neg_take)
+    selected = pos_matches[:n_pos_take] + neg_matches[:n_neg_take]
+    for row in selected:
+        row["doc_index"] = dataset.index_labels([row["doc_index"]])[0]
 
     df_ctx = pd.DataFrame(
         selected,

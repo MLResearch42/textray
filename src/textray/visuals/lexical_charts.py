@@ -324,7 +324,7 @@ def build_dispersion_chart(
             tooltip=[
                 alt.Tooltip("term:N", title="Term"),
                 alt.Tooltip("class_label:N", title="Class"),
-                alt.Tooltip("doc_index:Q", title="Doc Index", format=","),
+                alt.Tooltip("doc_index:N", title="Row (DataFrame index)"),
                 alt.Tooltip(
                     "position:Q", title="Position", format=".1f" if mode == "document" else ","
                 ),

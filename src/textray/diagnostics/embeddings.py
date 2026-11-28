@@ -381,7 +381,7 @@ def run_embedding_map(
 
     emb_df = pd.DataFrame(
         {
-            "doc_index": sel,
+            "doc_index": dataset.index_labels(sel),
             "x": np.round(coords[:, 0], 4),
             "y": np.round(coords[:, 1], 4),
             "class_label": dataset.class_labels.iloc[sel].to_numpy(),

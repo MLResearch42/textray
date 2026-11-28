@@ -163,6 +163,9 @@ def run_duplicates(
     ]
     pairs_df = pd.DataFrame(pair_rows, columns=_PAIR_COLUMNS)
     if not pairs_df.empty:
+        # Positions -> the caller's index labels, so df.loc[pairs["doc_idx_a"]] works.
+        pairs_df["doc_idx_a"] = dataset.index_labels(pairs_df["doc_idx_a"])
+        pairs_df["doc_idx_b"] = dataset.index_labels(pairs_df["doc_idx_b"])
         pairs_df = (
             pairs_df.sort_values(
                 ["label_conflict", "split_leak", "similarity"], ascending=[False, False, False]
@@ -175,15 +178,16 @@ def run_duplicates(
     dup_doc_pct = affected_docs / max(n_docs, 1) * 100.0
 
     conflict_idx = np.flatnonzero(conflict_partner_counts)
+    # Most-conflicted first, then in row order; doc_index holds the caller's index labels.
+    conflict_idx = conflict_idx[np.lexsort((conflict_idx, -conflict_partner_counts[conflict_idx]))]
     conflicting_docs = pd.DataFrame(
         {
-            "doc_index": conflict_idx,
+            "doc_index": dataset.index_labels(conflict_idx),
             "class_label": cls_labels.iloc[conflict_idx].to_numpy(),
             "n_conflicting_partners": conflict_partner_counts[conflict_idx],
             "snippet": [truncate_snippet(str(texts.iloc[i]), 150) for i in conflict_idx],
         }
-    ).sort_values(["n_conflicting_partners", "doc_index"], ascending=[False, True])
-    conflicting_docs = conflicting_docs.reset_index(drop=True)
+    )
 
     summary_rows = [
         {"category": "Exact Duplicate Pairs", "count": n_exact_pairs},

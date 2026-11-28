@@ -108,6 +108,7 @@ Every method returns a unified `DiagnosticResult` that renders directly in Jupyt
 
 - `res.chart` — interactive `altair.Chart`
 - `res.data` — tidy `pandas.DataFrame` backing the chart
+  (`doc_index` columns hold your DataFrame's index labels, so `df.loc[res.data["doc_index"]]` returns the original rows)
 - `res.metrics` — `dict` of key scalar summary metrics
 - `res.warnings` — list of structured `DiagnosticWarning` leakage/artifact alerts
 - `res.extras` — auxiliary DataFrames (e.g., trimmed outliers, header/footer tables, leaf rules)

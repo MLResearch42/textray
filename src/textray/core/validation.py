@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -43,6 +44,17 @@ class ValidatedDataset:
     splits: pd.Series | None
     n_missing_text: int
     n_dropped_null_labels: int
+    # Index labels of the analysed rows in the caller's DataFrame, in analysis order.
+    source_index: pd.Index
+
+    def index_labels(self, positions: Any) -> np.ndarray:
+        """Map row positions in the analysed data to index labels of the caller's DataFrame.
+
+        Every ``doc_index`` / ``doc_idx_*`` column in textray results holds these labels, so
+        ``df.loc[result.data["doc_index"]]`` returns the original rows even when rows with
+        missing labels were dropped, the frame was shuffled, or it has a custom index.
+        """
+        return self.source_index.to_numpy()[np.asarray(positions, dtype=np.int64)]
 
 
 def validate_inputs(
@@ -73,6 +85,14 @@ def validate_inputs(
     work_df = df.loc[valid_mask].copy().reset_index(drop=True)
     if work_df.empty:
         raise ValueError(f"Column '{label_col}' contains only missing values.")
+    source_index = df.index[valid_mask]
+    if not source_index.is_unique:
+        warnings.warn(
+            "The DataFrame index has duplicate labels, so `doc_index` values in textray results "
+            "can match more than one row. Call `df.reset_index()` first for unique row ids.",
+            UserWarning,
+            stacklevel=3,
+        )
 
     unique_labels = pd.unique(work_df[label_col]).tolist()
     if len(unique_labels) != 2:
@@ -119,6 +139,7 @@ def validate_inputs(
         splits=splits,
         n_missing_text=n_missing_text,
         n_dropped_null_labels=n_dropped_null_labels,
+        source_index=source_index,
     )
 
 

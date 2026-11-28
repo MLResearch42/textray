@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import sys
 import types
@@ -469,3 +470,110 @@ def test_pos_works_without_spacy_or_nltk(ray: tr.TextRay, monkeypatch: pytest.Mo
     assert res.metrics["backend"] == "heuristic-fallback"
     with pytest.raises(ImportError, match=r"textray\[pos\]"):
         ray.pos_distribution(backend="spacy")
+
+
+# ---------------------------------------------------------------------------
+# doc_index must point back at the caller's DataFrame (df.loc[doc_index])
+# ---------------------------------------------------------------------------
+
+
+def _compact(text: str) -> str:
+    return " ".join(str(text).split())
+
+
+def _frames_with_awkward_index() -> dict[str, pd.DataFrame]:
+    base = tr.make_leaky_dataset(n_samples=160, random_state=4)
+    missing = base.copy()
+    missing.loc[[2, 9, 40], "label"] = None  # rows dropped during validation
+    ids = base.copy()
+    ids.index = [f"TICKET-{k}" for k in range(5000, 5000 + len(ids))]
+    shuffled = base.sample(frac=1.0, random_state=2)
+    return {"missing_labels": missing, "string_index": ids, "shuffled": shuffled}
+
+
+@pytest.mark.parametrize("case", ["missing_labels", "string_index", "shuffled"])
+def test_doc_index_points_at_original_rows(case: str) -> None:
+    df = _frames_with_awkward_index()[case]
+    ray = tr.analyze(df, "text", "label", positive_label="urgent")
+
+    issues = ray.label_issues(top_n=10).data
+    for idx, snippet in zip(issues["doc_index"], issues["snippet"], strict=True):
+        assert _compact(df.loc[idx, "text"]).startswith(snippet.rstrip("…"))
+
+    dups = ray.duplicates().data
+    assert not dups.empty
+    for a, b, kind in zip(dups["doc_idx_a"], dups["doc_idx_b"], dups["match_type"], strict=True):
+        if kind == "exact":
+            assert _compact(df.loc[a, "text"]).lower() == _compact(df.loc[b, "text"]).lower()
+
+    ctx = ray.context("august", n=6).data
+    for idx, match in zip(ctx["doc_index"], ctx["match"], strict=True):
+        assert match.lower() in df.loc[idx, "text"].lower()
+
+    emb = ray.embedding_map(method="pca").data
+    disp = ray.dispersion(terms=["august"]).data
+    assert set(emb["doc_index"]) <= set(df.index)
+    assert set(disp["doc_index"]) <= set(df.index)
+
+
+def test_conflicting_docs_use_original_index() -> None:
+    df = _dup_frame()
+    df.index = [f"row-{k}" for k in range(len(df))]
+    res = tr.analyze(df, "text", "label", positive_label="urgent").duplicates()
+    assert sorted(res.extras["conflicting_docs"]["doc_index"]) == ["row-30", "row-31"]
+
+
+def test_duplicate_index_labels_warn() -> None:
+    df = tr.make_leaky_dataset(n_samples=60, random_state=0)
+    df.index = [0] * len(df)
+    with pytest.warns(UserWarning, match="duplicate labels"):
+        tr.analyze(df, "text", "label", positive_label="urgent")
+
+
+def test_string_doc_index_tooltips_are_not_numeric() -> None:
+    df = tr.make_leaky_dataset(n_samples=120, random_state=0)
+    df.index = [f"id-{k}" for k in range(len(df))]
+    spec = tr.analyze(df, "text", "label", positive_label="urgent").label_issues().chart_spec()
+    text = json.dumps(spec)
+    assert '"field": "doc_index", "title": "Row (DataFrame index)", "type": "nominal"' in text
+
+
+# ---------------------------------------------------------------------------
+# context(n=...) returns n distinct rows, balanced across classes
+# ---------------------------------------------------------------------------
+
+
+def _context_ray(n_pos: int, n_neg: int) -> tr.TextRay:
+    texts = [f"alpha outage {k}" for k in range(n_pos)] + [f"beta outage {k}" for k in range(n_neg)]
+    labels = ["urgent"] * n_pos + ["normal"] * n_neg
+    texts += [f"filler text {k}" for k in range(10)]
+    labels += ["urgent", "normal"] * 5
+    return tr.analyze(
+        pd.DataFrame({"text": texts, "label": labels}), "text", "label", positive_label="urgent"
+    )
+
+
+@pytest.mark.parametrize(
+    ("n_pos", "n_neg", "n", "want_pos", "want_neg"),
+    [
+        (5, 5, 1, 1, 0),  # odd row goes to the positive class
+        (5, 5, 2, 1, 1),
+        (5, 5, 5, 3, 2),
+        (1, 9, 4, 1, 3),  # positive short -> negatives fill the gap
+        (9, 0, 4, 4, 0),
+        (2, 6, 10, 2, 6),  # fewer matches than n -> every match once, no repeats
+    ],
+)
+def test_context_row_selection(
+    n_pos: int, n_neg: int, n: int, want_pos: int, want_neg: int
+) -> None:
+    data = _context_ray(n_pos, n_neg).context("outage", n=n).data
+    assert len(data) == want_pos + want_neg
+    assert data["doc_index"].is_unique
+    assert (data["class_label"] == "urgent").sum() == want_pos
+    assert (data["class_label"] == "normal").sum() == want_neg
+
+
+def test_context_rejects_non_positive_n(ray: tr.TextRay) -> None:
+    with pytest.raises(ValueError, match="at least 1"):
+        ray.context("august", n=0)

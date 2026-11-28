@@ -5,6 +5,8 @@ All notable changes to `textray` will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- `doc_index` (and `doc_idx_a` / `doc_idx_b` in `duplicates()`) now hold the index labels of your own DataFrame, so `df.loc[res.data["doc_index"]]` returns the right rows. Previously they were positions after rows with missing labels were dropped and the index was reset, so they pointed at the wrong document (or raised `KeyError`) whenever labels were missing or the frame had a custom or shuffled index. Applies to `label_issues`, `duplicates` (incl. `extras["conflicting_docs"]`), `context`, `dispersion` and `embedding_map`. A `UserWarning` is raised if the index has duplicate labels.
+- `context(term, n)` returns exactly `n` distinct documents (or every match if fewer): `n=1` used to return 2 rows, and a document could be listed twice when one class had few matches. Odd `n` gives the extra row to the positive class; `n < 1` raises `ValueError`.
 - `duplicates()`: counts and warnings now cover every pair. Previously `max_pairs` was applied while pairs were still being found, so label conflicts beyond the cap were missed (the critical warning could fail to fire) and exact-pair counts were capped.
 - HTML reports and `DiagnosticResult.save(".html")`: chart data is escaped before going into `<script>`, so a document containing `</script>` can no longer inject markup or script.
 - `dividing_terms(metric="tfidf")`: bigrams/trigrams that span a removed stopword no longer score 0; TF-IDF is now built from the same count matrix.

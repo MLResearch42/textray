@@ -261,7 +261,7 @@ def run_label_issues(
     issues_df = (
         pd.DataFrame(
             {
-                "doc_index": np.arange(len(y)),
+                "doc_index": dataset.index_labels(np.arange(len(y))),
                 "given_label": dataset.class_labels.to_numpy(),
                 "suggested_label": np.where(pred_bin == 1, dataset.pos_name, dataset.neg_name),
                 "pos_proba": np.round(probs, 4),

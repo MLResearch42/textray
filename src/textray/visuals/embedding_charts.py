@@ -25,7 +25,7 @@ def build_embedding_map_chart(
     legend_sel = alt.selection_point(fields=["class_label"], bind="legend")
 
     tooltips: list[alt.Tooltip] = [
-        alt.Tooltip("doc_index:Q", title="Doc Index", format=","),
+        alt.Tooltip("doc_index:N", title="Row (DataFrame index)"),
         alt.Tooltip("class_label:N", title="Class"),
         alt.Tooltip("local_purity:Q", title="10-NN Purity", format=".2f"),
         alt.Tooltip("word_count:Q", title="Words", format=","),

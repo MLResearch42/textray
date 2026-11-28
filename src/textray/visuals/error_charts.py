@@ -184,7 +184,7 @@ def build_label_issues_chart(
             ),
             color=alt.Color("given_label:N", scale=color_scale, title="Given Label"),
             tooltip=[
-                alt.Tooltip("doc_index:Q", title="Doc Index", format=","),
+                alt.Tooltip("doc_index:N", title="Row (DataFrame index)"),
                 alt.Tooltip("given_label:N", title="Given Label"),
                 alt.Tooltip("suggested_label:N", title="Suggested Label"),
                 alt.Tooltip("pos_proba:Q", title=f"P({pos_name})", format=".3f"),
