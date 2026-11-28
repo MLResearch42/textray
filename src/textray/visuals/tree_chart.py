@@ -12,6 +12,49 @@ from textray.visuals.theme import (
     class_color_scale,
 )
 
+# Approximate glyph widths (px per character) for the card fonts below; generous so text
+# stays inside the card for typical sans-serif fonts.
+_LINE1_CHAR_PX = 6.6  # 10.5px bold
+_LINE2_CHAR_PX = 5.8  # 9.5px regular
+_CARD_PADDING_PX = 16
+_MIN_CARD_PX = 96
+_MAX_CARD_PX = 230
+_CARD_HEIGHT_PX = 40
+_CARD_GAP_PX = 12  # minimum horizontal gap between two cards on the same row
+_EDGE_MARGIN_PX = 10  # space between the outermost cards and the chart edge
+_MAX_CLASS_NAME_ON_CARD = 12  # longer positive-class names are left off the cards
+# Beyond these lengths a label is shortened with "…" (the tooltip keeps the full text).
+_MAX_LINE1_CHARS = int((_MAX_CARD_PX - _CARD_PADDING_PX) / _LINE1_CHAR_PX)
+_MAX_LINE2_CHARS = int((_MAX_CARD_PX - _CARD_PADDING_PX) / _LINE2_CHAR_PX)
+
+
+def _fit(text: str, max_chars: int) -> str:
+    return text if len(text) <= max_chars else text[: max_chars - 1].rstrip() + "…"
+
+
+def tree_card_width(line1: str, line2: str) -> float:
+    """Width in px of a card that fits both of its label lines."""
+    text_px = max(len(line1) * _LINE1_CHAR_PX, len(line2) * _LINE2_CHAR_PX)
+    return float(min(_MAX_CARD_PX, max(_MIN_CARD_PX, text_px + _CARD_PADDING_PX)))
+
+
+def tree_layout_unit_px(nodes: pd.DataFrame) -> float:
+    """Pixels per x-unit so no two cards on the same row overlap.
+
+    Each card has its own width (``card_w``). Neighbours on a row are at least one x-unit
+    apart (leaves sit on consecutive integers; parents sit midway over their leaves), so
+    the tightest neighbouring pair sets the scale.
+    """
+    unit = 0.0
+    for _, row in nodes.sort_values("x").groupby("depth"):
+        xs = row["x"].to_numpy(dtype=float)
+        ws = row["card_w"].to_numpy(dtype=float)
+        for i in range(1, len(xs)):
+            dx = xs[i] - xs[i - 1]
+            if dx > 0:
+                unit = max(unit, (ws[i - 1] / 2 + ws[i] / 2 + _CARD_GAP_PX) / dx)
+    return unit if unit > 0 else float(nodes["card_w"].max() + _CARD_GAP_PX)
+
 
 def build_decision_tree_chart(
     nodes_df: pd.DataFrame,
@@ -25,29 +68,59 @@ def build_decision_tree_chart(
     if nodes_df.empty:
         return None
 
-    x_min = float(nodes_df["x"].min()) - 0.75
-    x_max = float(nodes_df["x"].max()) + 0.75
+    plot_nodes = nodes_df.copy()
+    # Split nodes show the term itself (the edges below say how it splits); leaves show
+    # the predicted class. Counts stay exact: each card is as wide as its own text.
+    plot_nodes["card_line1"] = [
+        _fit(f"'{term}'" if not leaf else str(line1), _MAX_LINE1_CHARS)
+        for term, leaf, line1 in zip(
+            plot_nodes["split_term"], plot_nodes["is_leaf"], plot_nodes["label_line1"], strict=True
+        )
+    ]
+    # Long class names would make every card wide, so the card then shows only the
+    # percentage and the subtitle says which class it refers to.
+    short_pct = len(pos_name) > _MAX_CLASS_NAME_ON_CARD
+    if short_pct:
+        plot_nodes["card_line2"] = [
+            f"n={int(n):,} ({pos / max(int(n), 1) * 100:.0f}%)"
+            for n, pos in zip(plot_nodes["n_samples"], plot_nodes["pos_count"], strict=True)
+        ]
+    else:
+        plot_nodes["card_line2"] = [
+            _fit(str(t), _MAX_LINE2_CHARS) for t in plot_nodes["label_line2"]
+        ]
+    plot_nodes["card_w"] = [
+        tree_card_width(a, b)
+        for a, b in zip(plot_nodes["card_line1"], plot_nodes["card_line2"], strict=True)
+    ]
+
+    # Horizontal scale: the tightest pair of neighbouring cards decides it. No upper cap:
+    # a big tree scrolls sideways (report and notebook outputs allow it) rather than
+    # overlapping its cards.
+    unit_px = tree_layout_unit_px(plot_nodes)
+    half_units = (plot_nodes["card_w"] / 2 + _EDGE_MARGIN_PX) / unit_px
+    x_min = float((plot_nodes["x"] - half_units).min())
+    x_max = float((plot_nodes["x"] + half_units).max())
+    width = max(580, int(round((x_max - x_min) * unit_px)))
+    if width > (x_max - x_min) * unit_px:  # narrow tree: centre it in the minimum width
+        extra = (width / unit_px - (x_max - x_min)) / 2
+        x_min, x_max = x_min - extra, x_max + extra
+    px_per_x = width / (x_max - x_min)
+
+    max_depth = max(1, int(nodes_df["depth"].max()))
     y_min = float(nodes_df["y"].min()) - 0.55
     y_max = float(nodes_df["y"].max()) + 0.55
-
-    n_leaves = max(1, int(nodes_df["is_leaf"].sum()))
-    max_depth = max(1, int(nodes_df["depth"].max()))
-    card_w = 114
-    card_h = 40
-    width = max(580, min(920, n_leaves * 124))
     height = max(300, (max_depth + 1) * 115)
+    px_per_y = height / (y_max - y_min)
+
+    # Card corners in data units, so every card can have its own width.
+    plot_nodes["card_x0"] = plot_nodes["x"] - plot_nodes["card_w"] / 2 / px_per_x
+    plot_nodes["card_x1"] = plot_nodes["x"] + plot_nodes["card_w"] / 2 / px_per_x
+    plot_nodes["card_y0"] = plot_nodes["y"] - _CARD_HEIGHT_PX / 2 / px_per_y
+    plot_nodes["card_y1"] = plot_nodes["y"] + _CARD_HEIGHT_PX / 2 / px_per_y
 
     x_scale = alt.Scale(domain=[x_min, x_max])
     y_scale = alt.Scale(domain=[y_min, y_max])
-
-    plot_nodes = nodes_df.copy()
-
-    def _fit(text: str, max_chars: int = 16) -> str:
-        s = str(text)
-        return s if len(s) <= max_chars else s[: max_chars - 1].rstrip() + "…"
-
-    plot_nodes["card_line1"] = plot_nodes["label_line1"].apply(lambda s: _fit(s, 17))
-    plot_nodes["card_line2"] = plot_nodes["label_line2"].apply(lambda s: _fit(s, 19))
 
     layers: list[alt.Chart] = []
 
@@ -97,19 +170,15 @@ def build_decision_tree_chart(
         )
         layers.extend([lines, edge_bg, edge_labels])
 
-    # Wide rounded node cards colored smoothly by % positive class so labels stay inside
+    # Rounded node cards, each sized to its text, colored smoothly by % positive class
     node_cards = (
         alt.Chart(plot_nodes)
-        .mark_rect(
-            width=card_w,
-            height=card_h,
-            cornerRadius=7,
-            stroke="#1E293B",
-            strokeWidth=1.2,
-        )
+        .mark_rect(cornerRadius=7, stroke="#1E293B", strokeWidth=1.2)
         .encode(
-            x=alt.X("x:Q", scale=x_scale, axis=None),
-            y=alt.Y("y:Q", scale=y_scale, axis=None),
+            x=alt.X("card_x0:Q", scale=x_scale, axis=None),
+            x2="card_x1:Q",
+            y=alt.Y("card_y0:Q", scale=y_scale, axis=None),
+            y2="card_y1:Q",
             fill=alt.Fill(
                 "pos_pct:Q",
                 title=f"% {pos_name}",
@@ -120,6 +189,7 @@ def build_decision_tree_chart(
             ),
             tooltip=[
                 alt.Tooltip("label_line1:N", title="Node"),
+                alt.Tooltip("split_term:N", title="Split Term"),
                 alt.Tooltip("n_samples:Q", title="Samples", format=","),
                 alt.Tooltip("pos_count:Q", title=f"{pos_name} Count", format=","),
                 alt.Tooltip("neg_count:Q", title=f"{neg_name} Count", format=","),
@@ -166,7 +236,11 @@ def build_decision_tree_chart(
         height=height,
         title=alt.Title(
             f"Shallow Decision Tree Surrogate ({representation.upper()})",
-            subtitle=f"5-Fold CV ROC-AUC = {tree_cv_auc:.3f} • Hover any node to inspect path & sample text",
+            subtitle=(
+                f"5-Fold CV ROC-AUC = {tree_cv_auc:.3f} • "
+                + (f"Card % = share of '{pos_name}' • " if short_pct else "")
+                + "Hover any node to inspect path & sample text"
+            ),
         ),
     )
     return apply_theme(chart)
