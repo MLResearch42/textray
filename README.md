@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/MLResearch42/textray/main/assets/textray-banner.jpg" alt="TEXTRAY — Binary Text Classification Diagnostics & Leakage Auditing" width="100%" />
+</p>
+
 # textray
 
 **X-ray diagnostics, leakage auditing, and interactive Altair visualizations for binary text classification.**
