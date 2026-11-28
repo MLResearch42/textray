@@ -164,10 +164,36 @@ def build_dividing_terms_chart(
         scat_df = pd.concat([top_score, top_freq]).drop_duplicates(subset=["term", "ngram"]).copy()
         scat_df["log_freq"] = np.log10(scat_df["total_count"].clip(lower=1))
 
-        # Label top 10 positive and top 10 negative terms
-        label_df = pd.concat(
-            [scat_df.nlargest(10, "score"), scat_df.nsmallest(10, "score")]
-        ).drop_duplicates(subset=["term"])
+        # Greedily select non-overlapping labels in normalized (x, y) plot coordinates so
+        # co-occurring n-grams at identical coordinates never pile on top of each other.
+        x_span = max(float(scat_df["log_freq"].max() - scat_df["log_freq"].min()), 1e-6)
+        y_span = max(float(scat_df["score"].max() - scat_df["score"].min()), 1e-6)
+        x_min_val = float(scat_df["log_freq"].min())
+        y_min_val = float(scat_df["score"].min())
+
+        chosen_indices: list[int] = []
+        placed_boxes: list[tuple[float, float, float]] = []
+        for subset in (
+            scat_df[scat_df["score"] > 0].sort_values("score", ascending=False),
+            scat_df[scat_df["score"] < 0].sort_values("score", ascending=True),
+        ):
+            picked = 0
+            for idx, row in subset.iterrows():
+                if picked >= 6:
+                    break
+                nx = (float(row["log_freq"]) - x_min_val) / x_span
+                ny = (float(row["score"]) - y_min_val) / y_span
+                half_w = max(0.09, min(0.24, len(str(row["term"])) * 0.011))
+                if any(
+                    abs(nx - px) < (half_w + pw) and abs(ny - py) < 0.085
+                    for px, py, pw in placed_boxes
+                ):
+                    continue
+                chosen_indices.append(int(idx))
+                placed_boxes.append((nx, ny, half_w))
+                picked += 1
+
+        label_df = scat_df.loc[chosen_indices].copy() if chosen_indices else scat_df.head(0).copy()
 
         pts = (
             alt.Chart(scat_df)

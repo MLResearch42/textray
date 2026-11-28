@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import altair as alt
 import pandas as pd
 
@@ -22,7 +24,7 @@ def build_embedding_map_chart(
         return None
 
     color_scale = class_color_scale(pos_name, neg_name)
-    legend_sel = alt.selection_point(fields=["class_label"], bind="legend")
+    legend_sel = alt.selection_point(name="class_isolate", fields=["class_label"], bind="legend")
 
     tooltips: list[alt.Tooltip] = [
         alt.Tooltip("doc_index:N", title="Row (DataFrame index)"),
@@ -48,24 +50,24 @@ def build_embedding_map_chart(
     x_scale = alt.Scale(domain=[x_dom[0] - x_pad, x_dom[1] + x_pad])
     y_scale = alt.Scale(domain=[y_dom[0] - y_pad, y_dom[1] + y_pad])
 
+    legend_cfg = alt.Legend(title="Class (Click to Isolate)", orient="top")
     scatter = (
         alt.Chart(plot_df)
         .mark_circle(size=46, stroke="#FFFFFF", strokeWidth=0.4)
         .encode(
             x=alt.X("x:Q", title=f"{method_label} 1", scale=x_scale),
             y=alt.Y("y:Q", title=f"{method_label} 2", scale=y_scale),
-            color=alt.Color("class_label:N", scale=color_scale, title="Class (Click to Isolate)"),
+            color=alt.Color("class_label:N", scale=color_scale, legend=legend_cfg),
             opacity=alt.condition(legend_sel, alt.value(0.78), alt.value(0.07)),
             tooltip=tooltips,
         )
-        .add_params(legend_sel)
         .interactive()
         .properties(width=580, height=440)
     )
 
     if not show_density:
         return apply_theme(
-            scatter.properties(
+            scatter.add_params(legend_sel).properties(
                 title=alt.Title(f"Semantic Embedding Map ({method_label})", subtitle=subtitle)
             )
         )
@@ -77,7 +79,7 @@ def build_embedding_map_chart(
         .encode(
             x=alt.X("x:Q", scale=x_scale, axis=None),
             y=alt.Y("density:Q", stack=None, axis=None),
-            color=alt.Color("class_label:N", scale=color_scale, legend=None),
+            color=alt.Color("class_label:N", scale=color_scale, legend=legend_cfg),
             opacity=alt.condition(legend_sel, alt.value(0.45), alt.value(0.05)),
         )
         .properties(width=580, height=70)
@@ -90,16 +92,22 @@ def build_embedding_map_chart(
         .encode(
             y=alt.Y("y:Q", scale=y_scale, axis=None),
             x=alt.X("density:Q", stack=None, axis=None),
-            color=alt.Color("class_label:N", scale=color_scale, legend=None),
+            color=alt.Color("class_label:N", scale=color_scale, legend=legend_cfg),
             opacity=alt.condition(legend_sel, alt.value(0.45), alt.value(0.05)),
         )
         .properties(width=70, height=440)
     )
 
-    combined = alt.vconcat(
-        top_density,
-        alt.hconcat(scatter, right_density, spacing=8),
-        spacing=8,
-        title=alt.Title(f"Semantic Embedding Map ({method_label})", subtitle=subtitle),
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="Automatically deduplicated selection parameter")
+        combined = (
+            alt.vconcat(
+                top_density,
+                alt.hconcat(scatter, right_density, spacing=8),
+                spacing=8,
+                title=alt.Title(f"Semantic Embedding Map ({method_label})", subtitle=subtitle),
+            )
+            .add_params(legend_sel)
+            .resolve_legend(color="shared")
+        )
     return apply_theme(combined)

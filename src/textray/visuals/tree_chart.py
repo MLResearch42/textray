@@ -25,24 +25,50 @@ def build_decision_tree_chart(
     if nodes_df.empty:
         return None
 
-    x_min = float(nodes_df["x"].min()) - 0.65
-    x_max = float(nodes_df["x"].max()) + 0.65
+    x_min = float(nodes_df["x"].min()) - 0.75
+    x_max = float(nodes_df["x"].max()) + 0.75
     y_min = float(nodes_df["y"].min()) - 0.55
     y_max = float(nodes_df["y"].max()) + 0.55
 
     n_leaves = max(1, int(nodes_df["is_leaf"].sum()))
     max_depth = max(1, int(nodes_df["depth"].max()))
-    width = max(560, min(980, n_leaves * 135))
-    height = max(280, (max_depth + 1) * 115)
+    card_w = 114
+    card_h = 40
+    width = max(580, min(920, n_leaves * 124))
+    height = max(300, (max_depth + 1) * 115)
 
     x_scale = alt.Scale(domain=[x_min, x_max])
     y_scale = alt.Scale(domain=[y_min, y_max])
 
+    plot_nodes = nodes_df.copy()
+
+    def _fit(text: str, max_chars: int = 16) -> str:
+        s = str(text)
+        return s if len(s) <= max_chars else s[: max_chars - 1].rstrip() + "…"
+
+    plot_nodes["card_line1"] = plot_nodes["label_line1"].apply(lambda s: _fit(s, 17))
+    plot_nodes["card_line2"] = plot_nodes["label_line2"].apply(lambda s: _fit(s, 19))
+
     layers: list[alt.Chart] = []
 
     if not edges_df.empty:
+        plot_edges = edges_df.copy()
+
+        def _short_branch(raw: str) -> str:
+            s = str(raw)
+            if s.startswith("NOT "):
+                return "absent"
+            if s.startswith("HAS "):
+                return "present"
+            if " ≤ " in s:
+                return "≤ " + s.split(" ≤ ", 1)[1]
+            if " > " in s:
+                return "> " + s.split(" > ", 1)[1]
+            return _fit(s, 12)
+
+        plot_edges["short_branch"] = plot_edges["branch_label"].apply(_short_branch)
         lines = (
-            alt.Chart(edges_df)
+            alt.Chart(plot_edges)
             .mark_rule(color="#94A3B8", strokeWidth=1.8)
             .encode(
                 x=alt.X("x:Q", scale=x_scale, axis=None),
@@ -51,21 +77,36 @@ def build_decision_tree_chart(
                 y2="y2:Q",
             )
         )
-        edge_labels = (
-            alt.Chart(edges_df)
-            .mark_text(fontSize=10, fontWeight=500, color="#334155", dy=-4)
+        edge_bg = (
+            alt.Chart(plot_edges)
+            .mark_rect(width=46, height=15, cornerRadius=3, fill="#FFFFFF", opacity=0.92)
             .encode(
                 x=alt.X("mid_x:Q", scale=x_scale, axis=None),
                 y=alt.Y("mid_y:Q", scale=y_scale, axis=None),
-                text="branch_label:N",
             )
         )
-        layers.extend([lines, edge_labels])
+        edge_labels = (
+            alt.Chart(plot_edges)
+            .mark_text(fontSize=9.5, fontWeight=600, color="#334155")
+            .encode(
+                x=alt.X("mid_x:Q", scale=x_scale, axis=None),
+                y=alt.Y("mid_y:Q", scale=y_scale, axis=None),
+                text="short_branch:N",
+                tooltip=[alt.Tooltip("branch_label:N", title="Split Condition")],
+            )
+        )
+        layers.extend([lines, edge_bg, edge_labels])
 
-    # Node circles/cards colored smoothly by % positive class
+    # Wide rounded node cards colored smoothly by % positive class so labels stay inside
     node_cards = (
-        alt.Chart(nodes_df)
-        .mark_point(shape="square", size=2400, filled=True, stroke="#1E293B", strokeWidth=1.2)
+        alt.Chart(plot_nodes)
+        .mark_rect(
+            width=card_w,
+            height=card_h,
+            cornerRadius=7,
+            stroke="#1E293B",
+            strokeWidth=1.2,
+        )
         .encode(
             x=alt.X("x:Q", scale=x_scale, axis=None),
             y=alt.Y("y:Q", scale=y_scale, axis=None),
@@ -90,12 +131,12 @@ def build_decision_tree_chart(
     )
 
     line1_text = (
-        alt.Chart(nodes_df)
-        .mark_text(dy=-8, fontSize=11, fontWeight=700)
+        alt.Chart(plot_nodes)
+        .mark_text(dy=-7, fontSize=10.5, fontWeight=700)
         .encode(
             x=alt.X("x:Q", scale=x_scale, axis=None),
             y=alt.Y("y:Q", scale=y_scale, axis=None),
-            text="label_line1:N",
+            text="card_line1:N",
             color=alt.condition(
                 "(datum.pos_pct >= 72) || (datum.pos_pct <= 28)",
                 alt.value("#FFFFFF"),
@@ -105,12 +146,12 @@ def build_decision_tree_chart(
     )
 
     line2_text = (
-        alt.Chart(nodes_df)
-        .mark_text(dy=9, fontSize=10, fontWeight=500)
+        alt.Chart(plot_nodes)
+        .mark_text(dy=8, fontSize=9.5, fontWeight=500)
         .encode(
             x=alt.X("x:Q", scale=x_scale, axis=None),
             y=alt.Y("y:Q", scale=y_scale, axis=None),
-            text="label_line2:N",
+            text="card_line2:N",
             color=alt.condition(
                 "(datum.pos_pct >= 72) || (datum.pos_pct <= 28)",
                 alt.value("#F8FAFC"),
