@@ -359,7 +359,9 @@ def run_pos_distribution(
         },
         warnings=warnings,
         description=(
-            f"Yellowbrick-style POS tag comparison ({used_backend}) highlighting grammatical and "
-            "structural differences between classes."
+            f"Compares the mix of grammar types—like nouns, verbs, adjectives, names, and numbers—"
+            f"between '{dataset.pos_name}' and '{dataset.neg_name}' (tagged using {used_backend}). "
+            "Big gaps on the right-hand difference chart (for example, way more numbers or proper names "
+            "in one group) often mean the two groups have different document formats or writing styles."
         ),
     )

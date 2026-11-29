@@ -298,8 +298,12 @@ def run_dividing_terms(
         },
         warnings=warnings,
         description=(
-            f"Most distinctive n-grams separating '{dataset.pos_name}' from '{dataset.neg_name}' "
-            f"scored by '{metric}'."
+            f"Shows the words and short phrases (1, 2, or 3 words long) that stand out most in "
+            f"'{dataset.pos_name}' compared to '{dataset.neg_name}' (scored using '{metric}'). "
+            f"Bars pointing right show up much more in '{dataset.pos_name}'; bars pointing left show up "
+            f"much more in '{dataset.neg_name}'. In the scatter plot, dots near the top or bottom are "
+            "the strongest clues—hover over any bar or dot to read an example and spot surprise giveaways "
+            "like dates, page numbers, or headers."
         ),
     )
 
@@ -374,7 +378,11 @@ def run_term_frequency(
             else 0,
         },
         warnings=[],
-        description="Yellowbrick-style token frequency distribution across the corpus and classes.",
+        description=(
+            "Counts the most common words across all documents, colored by which group they come from. "
+            "Comparing raw words against the cleaned list (after removing everyday filler words like "
+            "'the' and 'and') makes it easy to spot repeated boilerplate or leftover formatting noise."
+        ),
     )
 
 
@@ -506,9 +514,12 @@ def run_dispersion(
         },
         warnings=warnings,
         description=(
-            "Shows where target terms occur across dataset rows (catch batch/date drift) "
+            "Shows which rows of your dataset contain each word, from the first row to the last. "
+            "If tick marks clump in one slice of the chart, that word only showed up in a certain batch or time window."
             if mode == "corpus"
-            else "Shows where target terms occur within documents from 0% (start) to 100% (end) to catch headers/footers."
+            else "Maps where each word appears inside a document, from the very beginning (0%) to the "
+            "very end (100%). If marks pile up near 0% or 100%, that word is likely part of a copy-pasted "
+            "header, greeting, or footer rather than the main message."
         ),
     )
 
@@ -578,12 +589,21 @@ def run_word_correlation(
 
     if mode == "all":
         corr_mat = _safe_corr(X_bin)
-        subtitle = "Document-level binary co-occurrence correlation (Pearson r)"
+        subtitle = "How often two words appear together in the same document"
+        plain_desc = (
+            "A grid showing which words tend to travel together in the same documents. Darker blue "
+            "squares mean two words almost always show up as a pair—great for spotting linked template "
+            "words (like a month name paired with a year and ticket number). Hover any square for the exact score."
+        )
     else:
         pos_corr = _safe_corr(X_bin[dataset.y == 1])
         neg_corr = _safe_corr(X_bin[dataset.y == 0])
         corr_mat = pos_corr - neg_corr
-        subtitle = f"Correlation difference: r({dataset.pos_name}) - r({dataset.neg_name})"
+        subtitle = f"Pairs that travel together more in '{dataset.pos_name}' (blue) vs '{dataset.neg_name}' (orange)"
+        plain_desc = (
+            f"Shows word pairs that appear together much more often in '{dataset.pos_name}' (blue) "
+            f"than in '{dataset.neg_name}' (orange). Strong colored squares point to group-specific phrases or templates."
+        )
 
     records = []
     strong_pairs = []
@@ -627,7 +647,7 @@ def run_word_correlation(
             "strong_pairs_count": len(strong_pairs),
         },
         warnings=warnings,
-        description=subtitle,
+        description=plain_desc,
     )
 
 

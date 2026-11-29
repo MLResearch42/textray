@@ -458,9 +458,11 @@ def run_embedding_map(
         warnings=warnings,
         extras={"outliers": outliers_df},
         description=(
-            f"Interactive 2D {used_method.upper()} projection of {len(plot_df):,} documents "
-            f"(a stratified sample of {len(sel):,} of {n_total:,}; "
-            f"{len(outliers_df):,} outliers hidden). Click the class legend to isolate classes."
+            f"Places {len(plot_df):,} documents onto a 2D map ({used_method.upper()}, sampled from "
+            f"{n_total:,} total; {len(outliers_df):,} far-out points hidden) so similar messages sit "
+            "close together. Click a class name in the legend to isolate one group, and hover over any "
+            "dot to read that document. Cleanly separated color islands mean the groups are easy to tell "
+            "apart; mixed areas show where they overlap."
         ),
     )
     return result, (sel, X_sub, backend_label)

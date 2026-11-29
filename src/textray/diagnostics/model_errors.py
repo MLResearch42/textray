@@ -232,8 +232,10 @@ def run_error_analysis(
         warnings=warnings,
         extras={"confusion": confusion_df, "fp_terms": fp_terms_df, "fn_terms": fn_terms_df},
         description=(
-            "Breaks down TP/FP/TN/FN outcomes, predicted confidence, and n-grams uniquely associated "
-            "with False Positives vs True Negatives and False Negatives vs True Positives."
+            f"Shows where your model was right and where it slipped up (scored on: {eval_label}). "
+            f"TP and TN are correct guesses; FP are false alarms (guessed '{dataset.pos_name}' when it "
+            f"wasn't); FN are misses (failed to spot a real '{dataset.pos_name}'). The bottom charts "
+            "highlight which words most often show up when the model gets fooled."
         ),
     )
 
@@ -318,8 +320,9 @@ def run_label_issues(
         warnings=warnings,
         extras={"all_scores": issues_df},
         description=(
-            f"Ranks examples where {source} strongly disagrees with the ground-truth label "
-            "(disagreement score closer to 1.0 = stronger label-noise suspect)."
+            f"Finds documents where the label in your dataset strongly clashes with what {source} "
+            "expects. Scores closer to 1.0 (highlighted in red) are the strongest suspects for human "
+            "labeling mistakes or tricky edge cases—hover over the bars or open the table to inspect them."
         ),
     )
 
@@ -455,9 +458,9 @@ def run_model_vs_baseline(
         metrics=metrics,
         warnings=warnings,
         description=(
-            "Compares your model's predictions against transparent CV baselines to verify whether "
-            "performance comes from genuine semantic modeling or simple keywords/metadata. "
-            f"All models are scored on: {eval_label}."
+            f"Checks whether your model truly beats much simpler baselines on the same rows ({eval_label}): "
+            "a metadata-only model (no words at all), a basic single-word model, and a simple phrase model. "
+            "If a simple baseline nearly ties your model, easy keywords or formatting may be doing most of the work."
         ),
     )
 

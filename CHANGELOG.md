@@ -2,6 +2,12 @@
 
 All notable changes to `textray` will be documented in this file.
 
+## [0.1.1] - 2026-11-29
+
+### Changed
+- **Decluttered HTML report layout:** Moved all automated alerts (`Critical`, `Warning`, `Info`) into a single consolidated **All Alerts & Potential Issues** section at the end of the report (with a quick-jump link in the navigation bar), removing the warning stack from the top of the report and above individual charts.
+- **Plain-language descriptions:** Rewrote all 16 diagnostic descriptions in clear, accessible everyday English explaining what each test checks and how to read each chart, with improved typography (`14px` body copy, comfortable line-height and measure).
+
 ## [0.1.0] - 2026-11-29
 
 ### Added

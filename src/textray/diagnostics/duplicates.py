@@ -267,8 +267,10 @@ def run_duplicates(
         warnings=warnings,
         extras=extras,
         description=(
-            f"Detects exact duplicates and TF-IDF cosine near-duplicates (≥{near_threshold:.2f}), "
-            "flagging opposite-label conflicts and cross-split leakage." + shown_note
+            f"Looks for exact copy-paste duplicates and near-identical documents (at least "
+            f"{near_threshold * 100:.0f}% similar). Pay special attention to red bars: identical texts "
+            "with opposite labels confuse any model, and copies that appear in both training and test "
+            "splits make test scores look higher than they really are." + shown_note
         ),
     )
 

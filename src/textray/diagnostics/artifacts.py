@@ -204,7 +204,10 @@ def run_surface_audit(
         warnings=warnings,
         extras={"document_features": feat_df},
         description=(
-            "Tests whether purely structural signals (length, digits, casing, punctuation) predict the label."
+            "Tests whether a model can guess the label without reading any words—using only surface "
+            "clues like document length, how many numbers appear, uppercase letters, or punctuation. "
+            "The top bars show which clues differ most between groups; the bottom box plots show the "
+            "spread of the top 4 clues. If the 'canary' score is high (above 0.70), formatting alone may be giving the answer away."
         ),
     )
 
@@ -331,8 +334,10 @@ def run_pattern_audit(
         warnings=warnings,
         extras={"header_terms": header_terms.head(40), "footer_terms": footer_terms.head(40)},
         description=(
-            "Compares hit rates of common non-semantic artifact patterns and inspects document "
-            f"headers (first {boundary_tokens} tokens) and footers (last {boundary_tokens} tokens)."
+            "Counts how often non-content patterns—such as dates, years, page numbers, ticket codes, "
+            "links, or bracketed tags—show up in each group. The two smaller charts underneath zoom in "
+            f"on just the first {boundary_tokens} words (headers) and last {boundary_tokens} words "
+            "(footers) of every document to catch copy-pasted boilerplate."
         ),
     )
 
@@ -471,7 +476,8 @@ def run_shortcut_ablation(
         },
         warnings=warnings,
         description=(
-            "Quantifies how strongly a cross-validated text classifier relies on dates, digits, "
-            "header/footer tokens, or a handful of narrow keywords."
+            "Plays a 'what if we hide the clues?' test. We score a simple text model on the full text, "
+            "then re-score it after erasing dates, numbers, the first/last few words, or the top keywords. "
+            "A sharp score drop means the model was leaning heavily on that shortcut instead of reading the full message."
         ),
     )

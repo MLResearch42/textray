@@ -220,7 +220,9 @@ def run_summary(
         warnings=warnings,
         extras={"row_order_drift": drift_df},
         description=(
-            f"Binary dataset summary comparing '{dataset.pos_name}' (positive) vs "
-            f"'{dataset.neg_name}' (negative), including class balance and row-order stability."
+            f"A quick health check of your dataset comparing '{dataset.pos_name}' and '{dataset.neg_name}'. "
+            "The left chart shows how many documents are in each group. The right chart splits your rows "
+            "from start to finish into equal chunks to check whether one group bunches up in part of the "
+            "table—if the line jumps sharply up or down, your rows may be sorted by date or source instead of shuffled."
         ),
     )

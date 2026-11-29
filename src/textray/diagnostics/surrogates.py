@@ -353,8 +353,10 @@ def run_decision_tree(
         warnings=warnings,
         extras={"nodes": nodes_df, "edges": edges_df},
         description=(
-            f"Interpretable depth-{max_depth} tree on {representation.upper()} features revealing "
-            "which words drive the earliest class splits."
+            f"Builds a simple yes/no flowchart (at most {max_depth} steps deep) that sorts documents "
+            f"into groups using just a few words (measured by {representation.upper()}). Read it from "
+            "top to bottom and hover over any box to see an example message. If the very first split is "
+            "a date, page number, or header instead of real meaning, your dataset likely has a shortcut."
         ),
     )
 
@@ -479,7 +481,9 @@ def run_linear_drivers(
         },
         warnings=[],
         description=(
-            "Surfaces correlated predictive n-grams via a sparse linear surrogate, catching "
-            "secondary shortcuts that a greedy decision tree split may mask."
+            f"Lists the strongest 'push' words for a simple word-scoring model. Bars pointing right "
+            f"push a prediction toward '{dataset.pos_name}'; bars pointing left push toward "
+            f"'{dataset.neg_name}'. Unlike the flowchart above, this shows many clues side by side so "
+            "backup shortcuts don't hide behind the first split."
         ),
     )

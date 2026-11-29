@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "textray"
-version = "0.1.0"
+version = "0.1.1"
 description = "Interactive diagnostic visualizations and leakage auditing for binary text classification."
 readme = "README.md"
 license = { text = "MIT" }

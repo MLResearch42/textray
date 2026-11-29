@@ -58,8 +58,10 @@ def test_full_html_report(ray: tr.TextRay, tmp_path: Path) -> None:
         embedding_model="tfidf-svd",
     )
     assert out_path.exists()
-    assert "Executive Red Flags" in html_str
+    assert "All Alerts &amp; Potential Issues" in html_str
     assert "vegaEmbed" in html_str
     assert "Class-Dividing Terms" in html_str
     assert "Shallow Decision Tree Surrogate" in html_str
     assert "Model Error Slice" in html_str
+    # Consolidated alerts section appears at the end, after all chart sections
+    assert html_str.index('id="alerts-summary"') > html_str.index("Model Error Slice")
