@@ -426,6 +426,12 @@ uv run ruff check src tests
 uv run mypy src/textray
 ```
 
+## Contributors
+
+- **MLResearch42** — Project creator, design direction, and maintainer
+- **Gemini 4 Neon (Antigravity / Google DeepMind)** — Primary AI co-author (core architecture, diagnostic suite, Altair visualizations, offline VS Code rendering, HTML report, tests, and packaging)
+- **Claude Opus 5.5 (Anthropic)** — AI co-author (code review, bug fixes, and documentation refinements)
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
